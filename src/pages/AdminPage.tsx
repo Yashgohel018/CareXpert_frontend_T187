@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useEffect } from "react";
 import { useNavigate } from "react-router-dom";
 import { Button } from "../components/ui/button";
 import {
@@ -30,16 +30,16 @@ import {
   BarChart3,
   Activity,
 } from "lucide-react";
-import { useAuth } from "../context/auth-context";
+import { useAuthStore } from "../store/authstore";
+import { logger } from "@/lib/logger";
 
 export default function AdminPage() {
   const navigate = useNavigate();
-  const { user, isLoading } = useAuth();
-  const [_searchQuery, _setSearchQuery] = useState("");
-  const [_filterStatus, _setFilterStatus] = useState("all");
+  const user = useAuthStore((state) => state.user);
+  const isLoading = useAuthStore((state) => state.isLoading);
 
   useEffect(() => {
-    if (!isLoading && (!user || user.role !== "admin")) {
+    if (!isLoading && (!user || user.role !== "ADMIN")) {
       navigate("/auth/login");
     }
   }, [user, isLoading, navigate]);
@@ -151,13 +151,13 @@ export default function AdminPage() {
     },
   ];
 
-  const handleApproveDoctor = (doctorId: number) => {
-    console.log("Approving doctor:", doctorId);
+  const handleApproveDoctor = () => {
+    logger.debug("Doctor approval initiated", { safe: true });
     alert("Doctor approved successfully!");
   };
 
-  const handleRejectDoctor = (doctorId: number) => {
-    console.log("Rejecting doctor:", doctorId);
+  const handleRejectDoctor = () => {
+    logger.debug("Doctor rejection initiated", { safe: true });
     alert("Doctor application rejected.");
   };
 
@@ -170,7 +170,7 @@ export default function AdminPage() {
   }
 
   return (
-    <div className="p-6 md:p-8">
+    <div className="container mx-auto max-w-7xl p-6 md:p-8">
         {/* Header */}
         <div className="mb-8">
           <div className="flex items-center gap-3 mb-2">
@@ -186,7 +186,7 @@ export default function AdminPage() {
         </div>
 
         {/* Enhanced Stats Cards */}
-        <div className="grid grid-cols-1 md:grid-cols-4 gap-6 mb-8">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6 mb-8">
           <Card>
             <CardContent className="p-6">
               <div className="flex items-center justify-between">
@@ -265,7 +265,7 @@ export default function AdminPage() {
         </div>
 
         <Tabs defaultValue="analytics" className="space-y-6">
-          <TabsList className="grid w-full grid-cols-5 lg:w-auto lg:grid-cols-5">
+          <TabsList className="grid w-full grid-cols-2 sm:grid-cols-3 lg:w-auto lg:grid-cols-5 gap-2">
             <TabsTrigger value="analytics" className="flex items-center gap-2">
               <BarChart3 className="h-4 w-4" />
               Analytics
@@ -532,7 +532,7 @@ export default function AdminPage() {
                               <Button
                                 size="sm"
                                 className="w-full bg-green-600 hover:bg-green-700"
-                                onClick={() => handleApproveDoctor(request.id)}
+                                onClick={() => handleApproveDoctor()}
                               >
                                 <CheckCircle className="h-4 w-4 mr-2" />
                                 Approve
@@ -541,7 +541,7 @@ export default function AdminPage() {
                                 variant="destructive"
                                 size="sm"
                                 className="w-full"
-                                onClick={() => handleRejectDoctor(request.id)}
+                                onClick={() => handleRejectDoctor()}
                               >
                                 <XCircle className="h-4 w-4 mr-2" />
                                 Reject

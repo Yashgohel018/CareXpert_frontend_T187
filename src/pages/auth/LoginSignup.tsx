@@ -1,59 +1,162 @@
+/**
+ * LoginSignup.tsx - Auth page using react-hook-form + Zod for login, and manual Zod validation for signup.
+ * * Changes made (Issue #25):
+ * 1. Replaced useState for login form data with useForm hook from react-hook-form
+ * 2. Added Zod schemas for type-safe validation (loginSchema, signupSchema)
+ * 3. Removed manual onChange handlers for the login form - now using register() from react-hook-form
+ * 4. Added inline error messages for each login field via react-hook-form
+ * 5. Login validation is now schema-based via zodResolver; signup uses Zod safeParse with toast-based errors
+ * 6. Reduced re-renders for the login form - only touched fields re-render
+ */
+
 import { useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, Link } from "react-router-dom";
+import { useForm } from "react-hook-form";
+import { zodResolver } from "@hookform/resolvers/zod";
+import { z } from "zod";
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
 import { Label } from "../../components/ui/label";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "../../components/ui/card";
+import { Card, CardContent, CardHeader } from "../../components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "../../components/ui/tabs";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../components/ui/select";
-import { Badge } from "../../components/ui/badge";
-import { Heart, User, Stethoscope, MapPin, Eye, EyeOff } from "lucide-react";
+import { Heart, User, Stethoscope, MapPin, Eye, EyeOff, Phone } from "lucide-react";
 import { useAuthStore } from "../../store/authstore";
+import { api } from "@/lib/api";
 import axios from "axios";
-import { toast } from "sonner";
+import { notify } from "@/lib/toast";
+
+/**
+ * Zod Schema for Login Form
+ * - data: email or username (required, min 1 character)
+ * - password: required, min 6 characters
+ */
+const loginSchema = z.object({
+  data: z.string().min(1, "Email or username is required"),
+  password: z.string().min(6, "Password must be at least 6 characters"),
+});
+
+/**
+ * Zod Schema for Signup Form
+ * - Uses discriminatedUnion based on role (PATIENT vs DOCTOR)
+ * - Includes password confirmation validation via refine
+ * - Doctor requires specialty and clinicLocation
+ * - Patient requires location
+ */
+const baseSignupSchema = z.object({
+  firstName: z.string().min(1, "First name is required"),
+  lastName: z.string().min(1, "Last name is required"),
+  email: z.string().min(1, "Email is required").email("Invalid email address"),
+  phone: z.string().min(10, "Phone number must be at least 10 digits").regex(/^[0-9+\-\s()]*$/, "Invalid phone number"),
+  password: z.string()
+    .min(8, "Password must be at least 8 characters")
+    .regex(/[A-Z]/, "Must contain at least one uppercase letter")
+    .regex(/[a-z]/, "Must contain at least one lowercase letter")
+    .regex(/[0-9]/, "Must contain at least one number")
+    .regex(/[^A-Za-z0-9]/, "Must contain at least one special character"),
+  confirmPassword: z.string().min(1, "Please confirm your password"),
+});
+
+// Schema for Patient signup
+const patientSignupSchema = baseSignupSchema.extend({
+  role: z.literal("PATIENT"),
+  location: z.string().min(1, "Location is required"),
+});
+
+// Schema for Doctor signup
+const doctorSignupSchema = baseSignupSchema.extend({
+  role: z.literal("DOCTOR"),
+  specialty: z.string().min(1, "Specialty is required"),
+  clinicLocation: z.string().min(1, "Clinic location is required"),
+});
+
+// Combined signup schema with password match validation
+const signupSchema = z.discriminatedUnion("role", [patientSignupSchema, doctorSignupSchema])
+  .refine((data) => data.password === data.confirmPassword, {
+    message: "Passwords do not match",
+    path: ["confirmPassword"],
+  });
+
+// Type inference from Zod schemas
+type LoginFormData = z.infer<typeof loginSchema>;
+
+// Form type that includes all possible fields for react-hook-form
+// (We validate with Zod discriminated union on submit)
+type SignupFormFields = {
+  role: "PATIENT" | "DOCTOR" | "";
+  firstName: string;
+  lastName: string;
+  email: string;
+  phone: string;
+  password: string;
+  confirmPassword: string;
+  location: string;
+  specialty: string;
+  clinicLocation: string;
+};
 
 export default function LoginSignup() {
+  // UI state - kept as useState since these are not form data
   const [isLogin, setIsLogin] = useState(true);
   const [showPassword, setShowPassword] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
-  const [selectedRole, setSelectedRole] = useState<"PATIENT" | "DOCTOR" | null>(null);
-  
-  // Form states
-  const [loginData, setLoginData] = useState({
-    data: "",
-    password: "",
-  });
-  
-  const [signupData, setSignupData] = useState({
-    firstName: "",
-    lastName: "",
-    email: "",
-    password: "",
-    confirmPassword: "",
-    role: "",
-    specialty: "",
-    clinicLocation: "",
-    location: "",
-  });
 
   const navigate = useNavigate();
   const { setUser } = useAuthStore();
 
-  const handleLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
+  /**
+   * Login Form - using react-hook-form with Zod resolver
+   * Benefits:
+   * - No manual state management for form fields
+   * - Automatic validation on submit and onChange (after first submit)
+   * - Type-safe form data
+   */
+  const loginForm = useForm<LoginFormData>({
+    resolver: zodResolver(loginSchema),
+    defaultValues: {
+      data: "",
+      password: "",
+    },
+  });
+
+  /**
+   * Signup Form - using react-hook-form
+   * Uses SignupFormFields type to include ALL possible fields
+   * Validation is done automatically with Zod via resolver
+   */
+  const signupForm = useForm<SignupFormFields>({
+    resolver: zodResolver(signupSchema),
+    mode: "onChange",
+    defaultValues: {
+      role: "",
+      firstName: "",
+      lastName: "",
+      email: "",
+      phone: "",
+      password: "",
+      confirmPassword: "",
+      location: "",
+      specialty: "",
+      clinicLocation: "",
+    },
+  });
+
+  const selectedRole = signupForm.watch("role");
+
+  /**
+   * Handle Login - simplified with react-hook-form
+   * Form validation is handled automatically by zodResolver
+   */
+  const handleLogin = async (data: LoginFormData) => {
     setIsLoading(true);
 
     try {
-      const response = await axios.post(
-        `${import.meta.env.VITE_BASE_URL}/api/user/login`,
-        loginData,
-        { withCredentials: true }
-      );
+      const response = await api.post(`/user/login`, data);
 
       if (response.data.success) {
         setUser(response.data.data);
-        toast.success("Login successful!");
-        
+        notify.success("Login successful!");
+
         // Navigate based on role
         const role = response.data.data.role;
         if (role === "DOCTOR") {
@@ -64,23 +167,24 @@ export default function LoginSignup() {
           navigate("/admin");
         }
       }
-    } catch (error: any) {
-      toast.error(error.response?.data?.message || "Login failed");
+    } catch (error: unknown) {
+      if (axios.isAxiosError(error)) {
+        notify.error(error.response?.data?.message || "Login failed");
+      } else {
+        notify.error("Login failed");
+      }
     } finally {
       setIsLoading(false);
     }
   };
 
-  const handleSignup = async (e: React.FormEvent) => {
-    e.preventDefault();
-    
-    if (signupData.password !== signupData.confirmPassword) {
-      toast.error("Passwords do not match");
-      return;
-    }
-
-    if (!selectedRole) {
-      toast.error("Please select a role");
+  /**
+   * Handle Signup - with Zod validation via react-hook-form resolver
+   * Password matching and role-specific fields are validated by schema
+   */
+  const handleSignup = async (formValues: SignupFormFields) => {
+    if (!formValues.role) {
+      notify.error("Please select a role");
       return;
     }
 
@@ -88,51 +192,46 @@ export default function LoginSignup() {
 
     try {
       const payload = {
-        firstName: signupData.firstName,
-        lastName: signupData.lastName,
-        email: signupData.email,
-        password: signupData.password,
-        role: selectedRole,
-        ...(selectedRole === "DOCTOR" && {
-          specialty: signupData.specialty,
-          clinicLocation: signupData.clinicLocation,
+        firstName: formValues.firstName,
+        lastName: formValues.lastName,
+        email: formValues.email,
+        phone: formValues.phone,
+        password: formValues.password,
+        role: formValues.role,
+        ...(formValues.role === "DOCTOR" && {
+          specialty: formValues.specialty,
+          clinicLocation: formValues.clinicLocation,
         }),
-        ...(selectedRole === "PATIENT" && {
-          location: signupData.location,
+        ...(formValues.role === "PATIENT" && {
+          location: formValues.location,
         }),
       };
 
-      const response = await axios.post(
-        `${import.meta.env.VITE_BASE_URL}/api/user/signup`,
-        payload
-      );
+      const response = await api.post(`/user/signup`, payload);
 
       if (response.data.success) {
-        toast.success("Signup successful! Please login.");
+        notify.success("Signup successful! Please login.");
         setIsLogin(true);
-        setSignupData({
-          firstName: "",
-          lastName: "",
-          email: "",
-          password: "",
-          confirmPassword: "",
-          role: "",
-          specialty: "",
-          clinicLocation: "",
-          location: "",
-        });
-        setSelectedRole(null);
+        signupForm.reset();
       }
-    } catch (error: any) {
-      toast.error(error.response?.data?.message || "Signup failed");
+    } catch (error: unknown) {
+      if (axios.isAxiosError(error)) {
+        notify.error(error.response?.data?.message || "Signup failed");
+      } else {
+        notify.error("Signup failed");
+      }
     } finally {
       setIsLoading(false);
     }
   };
 
+  /**
+   * Handle role selection and update form accordingly
+   */
   const handleRoleSelect = (role: "PATIENT" | "DOCTOR") => {
-    setSelectedRole(role);
-    setSignupData(prev => ({ ...prev, role }));
+    signupForm.setValue("role", role, { shouldValidate: true, shouldDirty: true });
+    // Clear role-specific errors when role changes
+    signupForm.clearErrors(["location", "specialty", "clinicLocation"]);
   };
 
   return (
@@ -165,31 +264,40 @@ export default function LoginSignup() {
 
           <CardContent>
             <Tabs value={isLogin ? "login" : "signup"}>
-              {/* Login Tab */}
+              {/* Login Tab - Using react-hook-form's handleSubmit and register */}
               <TabsContent value="login">
-                <form onSubmit={handleLogin} className="space-y-6">
+                <form onSubmit={loginForm.handleSubmit(handleLogin)} className="space-y-6">
                   <div>
                     <Label htmlFor="login-data">Email or Username</Label>
                     <Input
                       id="login-data"
                       type="text"
-                      value={loginData.data}
-                      onChange={(e) => setLoginData(prev => ({ ...prev, data: e.target.value }))}
+                      {...loginForm.register("data")}
                       placeholder="Enter your email or username"
-                      required
                     />
+                    {loginForm.formState.errors.data && (
+                      <p className="text-sm text-red-500 mt-1">
+                        {loginForm.formState.errors.data.message}
+                      </p>
+                    )}
                   </div>
 
                   <div>
-                    <Label htmlFor="login-password">Password</Label>
+                    <div className="flex items-center justify-between mb-2">
+                      <Label htmlFor="login-password">Password</Label>
+                      <Link
+                        to="/forgot-password"
+                        className="text-sm font-medium text-blue-600 hover:underline dark:text-blue-400"
+                      >
+                        Forgot password?
+                      </Link>
+                    </div>
                     <div className="relative">
                       <Input
                         id="login-password"
                         type={showPassword ? "text" : "password"}
-                        value={loginData.password}
-                        onChange={(e) => setLoginData(prev => ({ ...prev, password: e.target.value }))}
+                        {...loginForm.register("password")}
                         placeholder="Enter your password"
-                        required
                       />
                       <Button
                         type="button"
@@ -201,6 +309,11 @@ export default function LoginSignup() {
                         {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                       </Button>
                     </div>
+                    {loginForm.formState.errors.password && (
+                      <p className="text-sm text-red-500 mt-1">
+                        {loginForm.formState.errors.password.message}
+                      </p>
+                    )}
                   </div>
 
                   <Button type="submit" className="w-full" disabled={isLoading}>
@@ -209,9 +322,9 @@ export default function LoginSignup() {
                 </form>
               </TabsContent>
 
-              {/* Signup Tab */}
+              {/* Signup Tab - Using react-hook-form's register and handleSubmit */}
               <TabsContent value="signup">
-                <form onSubmit={handleSignup} className="space-y-6">
+                <form onSubmit={signupForm.handleSubmit(handleSignup)} className="space-y-6">
                   {/* Role Selection */}
                   <div>
                     <Label>I want to join as:</Label>
@@ -235,6 +348,9 @@ export default function LoginSignup() {
                         <span>Doctor</span>
                       </Button>
                     </div>
+                    {signupForm.formState.errors.role && (
+                      <p className="text-sm text-red-500 mt-1">{signupForm.formState.errors.role.message}</p>
+                    )}
                   </div>
 
                   {/* Basic Info */}
@@ -243,21 +359,23 @@ export default function LoginSignup() {
                       <Label htmlFor="firstName">First Name</Label>
                       <Input
                         id="firstName"
-                        value={signupData.firstName}
-                        onChange={(e) => setSignupData(prev => ({ ...prev, firstName: e.target.value }))}
+                        {...signupForm.register("firstName")}
                         placeholder="John"
-                        required
                       />
+                      {signupForm.formState.errors.firstName && (
+                        <p className="text-sm text-red-500 mt-1">{signupForm.formState.errors.firstName.message}</p>
+                      )}
                     </div>
                     <div>
                       <Label htmlFor="lastName">Last Name</Label>
                       <Input
                         id="lastName"
-                        value={signupData.lastName}
-                        onChange={(e) => setSignupData(prev => ({ ...prev, lastName: e.target.value }))}
+                        {...signupForm.register("lastName")}
                         placeholder="Doe"
-                        required
                       />
+                      {signupForm.formState.errors.lastName && (
+                        <p className="text-sm text-red-500 mt-1">{signupForm.formState.errors.lastName.message}</p>
+                      )}
                     </div>
                   </div>
 
@@ -266,11 +384,29 @@ export default function LoginSignup() {
                     <Input
                       id="email"
                       type="email"
-                      value={signupData.email}
-                      onChange={(e) => setSignupData(prev => ({ ...prev, email: e.target.value }))}
+                      {...signupForm.register("email")}
                       placeholder="john@example.com"
-                      required
                     />
+                    {signupForm.formState.errors.email && (
+                      <p className="text-sm text-red-500 mt-1">{signupForm.formState.errors.email.message}</p>
+                    )}
+                  </div>
+
+                  <div>
+                    <Label htmlFor="phone">Phone Number</Label>
+                    <div className="relative">
+                      <Phone className="absolute left-3 top-3 h-4 w-4 text-gray-400" />
+                      <Input
+                        id="phone"
+                        type="tel"
+                        {...signupForm.register("phone")}
+                        placeholder="+1 (555) 000-0000"
+                        className="pl-10"
+                      />
+                    </div>
+                    {signupForm.formState.errors.phone && (
+                      <p className="text-sm text-red-500 mt-1">{signupForm.formState.errors.phone.message}</p>
+                    )}
                   </div>
 
                   {/* Doctor-specific fields */}
@@ -279,8 +415,8 @@ export default function LoginSignup() {
                       <div>
                         <Label htmlFor="specialty">Specialty</Label>
                         <Select
-                          value={signupData.specialty}
-                          onValueChange={(value) => setSignupData(prev => ({ ...prev, specialty: value }))}
+                          value={signupForm.watch("specialty") || ""}
+                          onValueChange={(value) => signupForm.setValue("specialty", value, { shouldValidate: true, shouldDirty: true })}
                         >
                           <SelectTrigger>
                             <SelectValue placeholder="Select your specialty" />
@@ -296,6 +432,9 @@ export default function LoginSignup() {
                             <SelectItem value="Other">Other</SelectItem>
                           </SelectContent>
                         </Select>
+                        {signupForm.formState.errors.specialty && (
+                          <p className="text-sm text-red-500 mt-1">{signupForm.formState.errors.specialty.message}</p>
+                        )}
                       </div>
 
                       <div>
@@ -304,13 +443,14 @@ export default function LoginSignup() {
                           <MapPin className="absolute left-3 top-3 h-4 w-4 text-gray-400" />
                           <Input
                             id="clinicLocation"
-                            value={signupData.clinicLocation}
-                            onChange={(e) => setSignupData(prev => ({ ...prev, clinicLocation: e.target.value }))}
+                            {...signupForm.register("clinicLocation")}
                             placeholder="City, State, Country"
                             className="pl-10"
-                            required
                           />
                         </div>
+                        {signupForm.formState.errors.clinicLocation && (
+                          <p className="text-sm text-red-500 mt-1">{signupForm.formState.errors.clinicLocation.message}</p>
+                        )}
                       </div>
                     </>
                   )}
@@ -323,13 +463,14 @@ export default function LoginSignup() {
                         <MapPin className="absolute left-3 top-3 h-4 w-4 text-gray-400" />
                         <Input
                           id="location"
-                          value={signupData.location}
-                          onChange={(e) => setSignupData(prev => ({ ...prev, location: e.target.value }))}
+                          {...signupForm.register("location")}
                           placeholder="City, State, Country"
                           className="pl-10"
-                          required
                         />
                       </div>
+                      {signupForm.formState.errors.location && (
+                        <p className="text-sm text-red-500 mt-1">{signupForm.formState.errors.location.message}</p>
+                      )}
                     </div>
                   )}
 
@@ -340,10 +481,8 @@ export default function LoginSignup() {
                       <Input
                         id="password"
                         type={showPassword ? "text" : "password"}
-                        value={signupData.password}
-                        onChange={(e) => setSignupData(prev => ({ ...prev, password: e.target.value }))}
+                        {...signupForm.register("password")}
                         placeholder="Create a password"
-                        required
                       />
                       <Button
                         type="button"
@@ -355,6 +494,9 @@ export default function LoginSignup() {
                         {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                       </Button>
                     </div>
+                    {signupForm.formState.errors.password && (
+                      <p className="text-sm text-red-500 mt-1">{signupForm.formState.errors.password.message}</p>
+                    )}
                   </div>
 
                   <div>
@@ -362,14 +504,15 @@ export default function LoginSignup() {
                     <Input
                       id="confirmPassword"
                       type="password"
-                      value={signupData.confirmPassword}
-                      onChange={(e) => setSignupData(prev => ({ ...prev, confirmPassword: e.target.value }))}
+                      {...signupForm.register("confirmPassword")}
                       placeholder="Confirm your password"
-                      required
                     />
+                    {signupForm.formState.errors.confirmPassword && (
+                      <p className="text-sm text-red-500 mt-1">{signupForm.formState.errors.confirmPassword.message}</p>
+                    )}
                   </div>
 
-                  <Button type="submit" className="w-full" disabled={isLoading || !selectedRole}>
+                  <Button type="submit" className="w-full" disabled={isLoading || !selectedRole || !signupForm.formState.isValid}>
                     {isLoading ? "Creating account..." : "Create Account"}
                   </Button>
                 </form>

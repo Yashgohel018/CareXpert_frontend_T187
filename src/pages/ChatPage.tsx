@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef } from "react";
+import { useEffect, useState, useRef, useCallback } from "react";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import {
@@ -28,9 +28,11 @@ import {
   User,
   Stethoscope,
   Trash2,
+  Loader2,
 } from "lucide-react";
-import axios from "axios";
-import { toast } from "sonner";
+import { api } from "@/lib/api";
+import { patientAPI, NormalizedDoctor } from "@/lib/services";
+import axios from "axios"; // Needed for axios.isAxiosError
 import {
   FormattedMessage,
   joinRoom,
@@ -44,34 +46,42 @@ import {
   loadRoomChatHistory as _loadRoomChatHistory,
 } from "@/sockets/socket";
 import { useAuthStore } from "@/store/authstore";
+import { relativeTime } from "@/lib/utils";
+import { notify } from "@/lib/toast";
+import { logger } from "@/lib/logger";
+import { sanitizeText, sanitizeImageUrl } from "@/lib/sanitize";
 
-type DoctorData = {
-  id: string;
-  specialty: string;
-  clinicLocation: string;
-  user: {
-    name: string;
-    profilePicture: string;
-  };
-  userId: string;
-};
+// Uses the normalized flat shape from patientAPI so name/profilePicture
+// are always at the top level regardless of backend payload shape.
+// doctor info normalized by patientAPI
+
+type DoctorData = NormalizedDoctor;
+
+// chat target selection
 
 type SelectedChat =
   | "ai"
   | { type: "doctor"; data: DoctorData }
   | {
-      type: "room";
-      id: string;
-      name: string;
-      members: UserData[];
-      admin: UserData[];
-    }; // Added type for community room
+    type: "room";
+    id: string;
+    name: string;
+    members: UserData[];
+    admin: UserData[];
+  }; // community room
+
+// user object returned in various endpoints; some fields are optional depending on context
 
 type UserData = {
   id: string;
   name: string;
   profilePicture: string;
+  role?: string;
+  specialty?: string;
+  location?: string;
 };
+
+// rooms for city/community chats
 
 type CityRoomData = {
   id: string;
@@ -80,12 +90,69 @@ type CityRoomData = {
   admin: UserData[];
 };
 
+// messages coming from backend history endpoints (not the socket payload)
+
+type ApiChatMessage = {
+  senderId: string;
+  receiverId?: string;
+  sender: { name: string };
+  message: string;
+  timestamp: string;
+  messageType?: string;
+  imageUrl?: string;
+};
+
+// AI-specific chat entries used in the AI tab
+
+type AiMessage = {
+  id: string;
+  type: "ai" | "user";
+  message: string;
+  time: string;
+  aiData?: AiChat;
+};
+
+// conversation summary shape for doctor-side DM list
+
+type DMConversation = {
+  otherUser: UserData;
+  lastMessage?: { message: string; timestamp: string };
+  unreadCount?: number;
+};
+
+
 type CityRoomApiResponse = {
   statuscode: number;
   message: string;
   success: string;
   data: CityRoomData;
 };
+
+// AI chat entry returned from backend
+type AiChat = {
+  id: string;
+  userMessage: string;
+  aiMessage: string;
+  createdAt: string;
+  probable_causes?: string[];
+  probableCauses?: string[];
+  severity?: string;
+  recommendation?: string;
+  disclaimer?: string;
+  // additional properties may exist depending on version
+};
+
+// conversation shape used for doctor-patient direct messages
+type ChatHistoryEntry = {
+  senderId: string;
+  receiverId: string | null;
+  sender: { name: string };
+  message: string;
+  timestamp: string;
+  messageType?: string;
+  imageUrl?: string;
+};
+
 
 export default function ChatPage() {
   const [message, setMessage] = useState("");
@@ -95,37 +162,34 @@ export default function ChatPage() {
   const [cityRoom, setCityRoom] = useState<CityRoomData[]>([]);
   const [showSidebar, setShowSidebar] = useState(false);
   const [isInitialLoad, setIsInitialLoad] = useState(true);
-  const [communityMembers, setCommunityMembers] = useState<any[]>([]);
+  const [communityMembers, setCommunityMembers] = useState<UserData[]>([]);
   const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
   const [showMembers, setShowMembers] = useState(false);
 
   // DM conversation state for doctors
-  const [dmConversations, setDmConversations] = useState<any[]>([]);
-  const [selectedConversation, setSelectedConversation] = useState<any>(null);
+  const [dmConversations, setDmConversations] = useState<DMConversation[]>([]);
+  const [selectedConversation, setSelectedConversation] = useState<DMConversation | null>(null);
 
   const messagesEndRef = useRef<HTMLDivElement>(null); // Ref for auto-scrolling
-  const url = `${import.meta.env.VITE_BASE_URL}/api`;
   const user = useAuthStore((state) => state.user);
 
   useEffect(() => {
     async function fetchAllDoctors() {
       try {
-        const res = await axios.get(`${url}/patient/fetchAllDoctors`, {
-          withCredentials: true,
-        });
+        const res = await patientAPI.getAllDoctors();
         if (res.data.success) {
           setDoctors(res.data.data);
         }
       } catch (err) {
         if (axios.isAxiosError(err) && err.response) {
-          toast.error(err.response.data?.message || "Something went wrong");
+          notify.error(err.response.data?.message || "Something went wrong");
         } else {
-          toast.error("Unknown error occurred");
+          notify.error("Unknown error occurred");
         }
       }
     }
     fetchAllDoctors();
-  }, [url]);
+  }, []);
 
   useEffect(() => {
     async function fetchCity() {
@@ -134,12 +198,10 @@ export default function ChatPage() {
       try {
         const endpoint =
           user.role === "DOCTOR"
-            ? `${url}/doctor/city-rooms`
-            : `${url}/patient/city-rooms`;
+            ? `/doctor/city-rooms`
+            : `/patient/city-rooms`;
 
-        const res = await axios.get<CityRoomApiResponse>(endpoint, {
-          withCredentials: true,
-        });
+        const res = await api.get<CityRoomApiResponse>(endpoint);
 
         if (res.data.success) {
           const data = res.data.data;
@@ -147,9 +209,9 @@ export default function ChatPage() {
         }
       } catch (err) {
         if (axios.isAxiosError(err) && err.response) {
-          toast.error(err.response.data?.message || "Something went wrong");
+          notify.error(err.response.data?.message || "Something went wrong");
         } else {
-          toast.error("Unknown error ocurred");
+          notify.error("Unknown error ocurred");
         }
       }
     }
@@ -157,8 +219,10 @@ export default function ChatPage() {
   }, [user]);
 
   // AI Chat state
-  const [aiMessages, setAiMessages] = useState<any[]>([]);
+  const [aiMessages, setAiMessages] = useState<AiMessage[]>([]);
   const [isAiLoading, setIsAiLoading] = useState(false);
+  const [isClearingAi, setIsClearingAi] = useState(false);
+  const [isSendingMessage, setIsSendingMessage] = useState(false);
   const [selectedLanguage, setSelectedLanguage] = useState(() => {
     // Load language from localStorage or default to English
     return localStorage.getItem("ai-chat-language") || "en";
@@ -227,23 +291,14 @@ export default function ChatPage() {
       (messages.length > 0 || aiMessages.length > 0) &&
       messagesEndRef.current
     ) {
-      messagesEndRef.current?.scrollIntoView({ behavior: "auto" });
+      messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
     }
-  }, [messages, aiMessages, isInitialLoad]); // Added isInitialLoad to dependencies
+  }, [messages, aiMessages, isInitialLoad]);
 
   // Load AI chat history when AI tab is selected
-  useEffect(() => {
-    if (selectedChat === "ai") {
-      loadAiChatHistory();
-    }
-  }, [selectedChat]);
-
-  // Function to load AI chat history
-  const loadAiChatHistory = async () => {
+  const loadAiChatHistory = useCallback(async () => {
     try {
-      const response = await axios.get(`${url}/ai-chat/history`, {
-        withCredentials: true,
-      });
+      const response = await api.get(`/ai-chat/history`);
       if (response.data.success) {
         const chats = response.data.data.chats || [];
         if (chats.length === 0) {
@@ -257,25 +312,19 @@ export default function ChatPage() {
             },
           ]);
         } else {
-          const formattedMessages = chats
-            .map((chat: any) => [
+          const formattedMessages: AiMessage[] = chats
+            .map((chat: AiChat) => [
               {
                 id: `${chat.id}-user`,
                 type: "user",
                 message: chat.userMessage,
-                time: new Date(chat.createdAt).toLocaleTimeString([], {
-                  hour: "2-digit",
-                  minute: "2-digit",
-                }),
+                time: relativeTime(chat.createdAt),
               },
               {
                 id: `${chat.id}-ai`,
                 type: "ai",
-                message: formatAiResponse(chat),
-                time: new Date(chat.createdAt).toLocaleTimeString([], {
-                  hour: "2-digit",
-                  minute: "2-digit",
-                }),
+                message: chat.aiMessage,
+                time: relativeTime(chat.createdAt),
                 aiData: chat,
               },
             ])
@@ -283,23 +332,19 @@ export default function ChatPage() {
           setAiMessages(formattedMessages);
         }
       }
-    } catch (error) {
-      console.error("Error loading AI chat history:", error);
-      // Show welcome message if no history
-      setAiMessages([
-        {
-          id: "welcome",
-          type: "ai",
-          message:
-            "Hello! I'm CareXpert AI, your health assistant. Describe your symptoms and I'll help analyze them for you.",
-          time: "Just now",
-        },
-      ]);
+    } catch (err) {
+      logger.error("Failed to load AI chat history", err);
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    if (selectedChat === "ai") {
+      loadAiChatHistory();
+    }
+  }, [selectedChat, loadAiChatHistory]);
 
   // Function to format AI response for display
-  const formatAiResponse = (chat: any) => {
+  const formatAiResponse = (chat: AiChat) => {
     // Handle both API response format (probable_causes) and database format (probableCauses)
     const probableCauses = chat.probable_causes || chat.probableCauses || [];
     const { severity: _severity, recommendation, disclaimer } = chat;
@@ -307,9 +352,6 @@ export default function ChatPage() {
     let response = `**Probable Causes:**\n${probableCauses
       .map((cause: string) => `• ${cause}`)
       .join("\n")}\n\n`;
-    // response += `**Severity:**\n ${
-    //   severity.charAt(0).toUpperCase() + severity.slice(1)
-    // }\n\n`;
     response += `**Recommendation:**\n${recommendation}\n\n`;
     response += `**Disclaimer:**\n${disclaimer}`;
 
@@ -318,23 +360,28 @@ export default function ChatPage() {
 
   // Clear AI chat history
   const handleClearAiChat = async () => {
+    if (isClearingAi) return;
+    setIsClearingAi(true);
+
+    // Optimistically clear UI
+    setAiMessages([
+      {
+        id: "welcome",
+        type: "ai",
+        message:
+          "Chat cleared. Hello! I'm CareXpert AI. Describe your symptoms and I'll help analyze them for you.",
+        time: relativeTime(new Date()),
+      },
+    ]);
+
     try {
-      await axios.delete(`${url}/ai-chat/history`, { withCredentials: true });
-      setAiMessages([
-        {
-          id: "welcome",
-          type: "ai",
-          message:
-            "Chat cleared. Hello! I'm CareXpert AI. Describe your symptoms and I'll help analyze them for you.",
-          time: new Date().toLocaleTimeString([], {
-            hour: "2-digit",
-            minute: "2-digit",
-          }),
-        },
-      ]);
-      toast.success("AI chat cleared");
+      await api.delete(`/ai-chat/history`);
+      notify.success("AI chat history cleared");
     } catch (error) {
-      toast.error("Failed to clear AI chat");
+      logger.error("Error clearing AI chat history:", error as Error);
+      notify.error("Failed to sync clear with server");
+    } finally {
+      setIsClearingAi(false);
     }
   };
 
@@ -344,59 +391,51 @@ export default function ChatPage() {
       setIsAiLoading(true);
 
       // Add user message immediately
-      const userMsg = {
+      const userMsg: AiMessage = {
         id: `user-${Date.now()}`,
         type: "user",
         message: userMessage,
-        time: new Date().toLocaleTimeString([], {
-          hour: "2-digit",
-          minute: "2-digit",
-        }),
+        time: relativeTime(new Date()),
       };
       setAiMessages((prev) => [...prev, userMsg]);
 
       // Clear the input immediately
       setMessage("");
 
-      const response = await axios.post(
-        `${url}/ai-chat/process`,
+      // Replaced with centralized API and retained timeout from main
+      const response = await api.post(
+        `/ai-chat/process`,
         {
           symptoms: userMessage,
           language: selectedLanguage,
         },
         {
-          withCredentials: true,
+          timeout: 15000,
         }
       );
 
       if (response.data.success) {
         const aiData = response.data.data;
-        const aiMsg = {
+        const aiMsg: AiMessage = {
           id: `ai-${Date.now()}`,
           type: "ai",
           message: formatAiResponse(aiData),
-          time: new Date().toLocaleTimeString([], {
-            hour: "2-digit",
-            minute: "2-digit",
-          }),
+          time: relativeTime(new Date()),
           aiData: aiData,
         };
         setAiMessages((prev) => [...prev, aiMsg]);
       }
     } catch (error) {
-      console.error("Error sending AI message:", error);
-      toast.error("Failed to get AI response. Please try again.");
+      logger.error("Error sending AI message:", error as Error);
+      notify.error("Failed to get AI response. Please try again.");
 
       // Add error message
-      const errorMsg = {
+      const errorMsg: AiMessage = {
         id: `error-${Date.now()}`,
         type: "ai",
         message:
           "Sorry, I'm having trouble processing your request. Please try again.",
-        time: new Date().toLocaleTimeString([], {
-          hour: "2-digit",
-          minute: "2-digit",
-        }),
+        time: relativeTime(new Date()),
       };
       setAiMessages((prev) => [...prev, errorMsg]);
     } finally {
@@ -411,19 +450,17 @@ export default function ChatPage() {
   // Function to fetch DM conversations for doctors
   const fetchDmConversations = async () => {
     try {
-      const response = await axios.get(`${url}/chat/doctor/conversations`, {
-        withCredentials: true,
-      });
+      const response = await api.get(`/chat/doctor/conversations`);
       if (response.data.success) {
         setDmConversations(response.data.data.conversations);
       }
     } catch (error) {
-      console.error("Error fetching DM conversations:", error);
+      logger.error("Error fetching DM conversations:", error as Error);
     }
   };
 
   // Function to handle conversation selection
-  const handleConversationSelect = async (conversation: any) => {
+  const handleConversationSelect = async (conversation: DMConversation) => {
     setSelectedConversation(conversation);
     setSelectedChat({
       type: "doctor",
@@ -432,10 +469,15 @@ export default function ChatPage() {
         userId: conversation.otherUser.id,
         specialty: "Patient",
         clinicLocation: "",
-        user: {
-          name: conversation.otherUser.name,
-          profilePicture: conversation.otherUser.profilePicture,
-        },
+        name: conversation.otherUser.name ?? "",
+        profilePicture: conversation.otherUser.profilePicture ?? "",
+        experience: "",
+        education: "",
+        bio: "",
+        languages: [],
+        consultationFee: 0,
+        averageRating: 0,
+        totalReviews: 0,
       },
     });
     setMessages([]);
@@ -451,151 +493,140 @@ export default function ChatPage() {
     try {
       const response = await loadOneOnOneChatHistory(patientId);
       if (response.success) {
-        const formattedMessages = response.data.messages.map((msg: any) => ({
+        const formattedMessages = response.data.messages.map((msg: ApiChatMessage) => ({
           roomId: generateRoomId(user?.id || "", patientId),
           senderId: msg.senderId,
           receiverId: msg.receiverId,
-          username: msg.sender.name,
-          text: msg.message,
-          time: new Date(msg.timestamp).toLocaleTimeString([], {
-            hour: "2-digit",
-            minute: "2-digit",
-          }),
+          username: sanitizeText(msg.sender.name),
+          text: sanitizeText(msg.message),
+          time: relativeTime(msg.timestamp),
           messageType: msg.messageType,
-          imageUrl: msg.imageUrl,
+          imageUrl: msg.imageUrl ? sanitizeImageUrl(msg.imageUrl) : undefined,
         }));
         setMessages(formattedMessages);
       }
     } catch (error) {
-      console.error("Error loading conversation history:", error);
+      logger.error("Error loading conversation history:", error as Error);
     }
   };
 
   // Function to fetch community members
   const fetchCommunityMembers = async (roomId: string) => {
     try {
-      const response = await axios.get(
-        `${
-          import.meta.env.VITE_BASE_URL
-        }/api/user/communities/${roomId}/members`,
-        { withCredentials: true }
-      );
+      // Replaced with centralized API and cleaned up template string
+      const response = await api.get(`/user/communities/${roomId}/members`);
       if (response.data.success) {
         setCommunityMembers(response.data.data.members);
       }
     } catch (error) {
-      console.error("Error fetching community members:", error);
+      logger.error("Error fetching community members:", error as Error);
     }
   };
 
   // Load chat history and join room when selected chat changes
   useEffect(() => {
+    let isMounted = true;
+
     const loadChatHistory = async () => {
-      console.log("ChatPage - User:", user);
-      console.log("ChatPage - Selected Chat:", selectedChat);
+      if (!user) return;
 
-      if (
-        user &&
-        typeof selectedChat === "object" &&
-        selectedChat.type === "doctor"
-      ) {
-        const roomId = generateRoomId(user.id, selectedChat.data.userId);
-        joinRoom(roomId);
+      try {
+        if (
+          typeof selectedChat === "object" &&
+          selectedChat.type === "doctor"
+        ) {
+          const roomId = generateRoomId(user.id, selectedChat.data.userId);
+          joinRoom(roomId);
 
-        try {
-          // Load 1-on-1 chat history
-          console.log(
-            "Loading chat history for doctor:",
-            selectedChat.data.userId
-          );
           const historyResponse = await loadOneOnOneChatHistory(
             selectedChat.data.userId
           );
-          console.log("Chat history response:", historyResponse);
-          if (historyResponse.success) {
+
+          if (isMounted && historyResponse.success) {
             const formattedMessages = historyResponse.data.messages.map(
-              (msg: any) => ({
+              (msg: ChatHistoryEntry) => ({
                 roomId: roomId,
                 senderId: msg.senderId,
                 receiverId: msg.receiverId,
-                username: msg.sender.name,
-                text: msg.message,
+                username: sanitizeText(msg.sender.name),
+                text: sanitizeText(msg.message),
                 time: new Date(msg.timestamp).toLocaleTimeString([], {
                   hour: "2-digit",
                   minute: "2-digit",
                 }),
                 messageType: msg.messageType,
-                imageUrl: msg.imageUrl,
+                imageUrl: msg.imageUrl ? sanitizeImageUrl(msg.imageUrl) : undefined,
               })
             );
             setMessages(formattedMessages);
           }
-        } catch (error) {
-          console.error("Error loading doctor chat history:", error);
-          setMessages([]);
-        }
-      } else if (
-        typeof selectedChat === "object" &&
-        selectedChat.type === "room"
-      ) {
-        // Load city room history and join the exact server room id
-        // Join will happen after we know the room id from server
-
-        try {
-          // Load city room chat history
+        } else if (
+          typeof selectedChat === "object" &&
+          selectedChat.type === "room"
+        ) {
           const historyResponse = await loadCityChatHistory(selectedChat.name);
-          if (historyResponse.success) {
-            if (historyResponse.data?.room?.id) {
-              setActiveRoomId(historyResponse.data.room.id);
-              if (user) {
-                joinCommunityRoom(
-                  historyResponse.data.room.id,
-                  user.id,
-                  user.name
-                );
-              }
-            } else {
-              setActiveRoomId(selectedChat.id);
-              if (user) {
-                joinCommunityRoom(selectedChat.id, user.id, user.name);
-              }
+
+          if (isMounted && historyResponse.success) {
+            const roomId =
+              historyResponse.data?.room?.id || selectedChat.id;
+
+            setActiveRoomId(roomId);
+
+            if (user) {
+              joinCommunityRoom(roomId, user.id, user.name);
             }
+
             const formattedMessages = historyResponse.data.messages.map(
-              (msg: any) => ({
-                roomId: historyResponse.data?.room?.id || selectedChat.id,
+              (msg: ChatHistoryEntry) => ({
+                roomId: roomId,
                 senderId: msg.senderId,
                 receiverId: null,
-                username: msg.sender.name,
-                text: msg.message,
+                username: sanitizeText(msg.sender.name),
+                text: sanitizeText(msg.message),
                 time: new Date(msg.timestamp).toLocaleTimeString([], {
                   hour: "2-digit",
                   minute: "2-digit",
                 }),
                 messageType: msg.messageType,
-                imageUrl: msg.imageUrl,
+                imageUrl: msg.imageUrl ? sanitizeImageUrl(msg.imageUrl) : undefined,
               })
             );
-            setMessages(formattedMessages);
-          }
 
-          // Fetch community members
-          await fetchCommunityMembers(selectedChat.id);
-        } catch (error) {
-          console.error("Error loading city chat history:", error);
+            setMessages(formattedMessages);
+
+            await fetchCommunityMembers(selectedChat.id);
+          }
+        } else if (selectedChat === "ai") {
           setMessages([]);
         }
-      } else if (selectedChat === "ai") {
-        // Clear messages for AI chat to display mock data
-        setMessages([]);
+      } catch (error) {
+        if (isMounted) {
+          logger.error("Error loading chat history:", error as Error);
+          setMessages([]);
+        }
       }
     };
 
     loadChatHistory();
+
+    return () => {
+      isMounted = false;
+    };
   }, [selectedChat, user]);
 
   const handleSendMessage = async () => {
-    if (!message.trim() || !selectedChat || !user) return;
+  if (!message.trim() || !selectedChat || !user) return;
+  if (isSendingMessage) return;
 
+    const sanitizedMessage = sanitizeText(message.trim());
+    if (!sanitizedMessage) {
+      notify.error('Invalid message content');
+      return;
+    }
+
+  setIsSendingMessage(true);
+
+  try {
     if (typeof selectedChat === "object" && selectedChat.type === "doctor") {
       const roomId = generateRoomId(user.id, selectedChat.data.userId);
 
@@ -604,51 +635,50 @@ export default function ChatPage() {
         senderId: user.id,
         receiverId: selectedChat.data.userId,
         username: user.name,
-        text: message.trim(),
+        text: sanitizedMessage,
         messageType: "TEXT",
-        time: new Date().toLocaleTimeString([], {
-          hour: "2-digit",
-          minute: "2-digit",
-        }),
+        time: relativeTime(new Date()),
       };
 
       sendMessage(payload);
-      // Optimistically add the sent message to the UI
       setMessages((prev) => [...prev, { ...payload, type: "user" }]);
       setMessage("");
+
     } else if (selectedChat === "ai") {
       // Handle AI message sending
-      await sendAiMessage(message.trim());
+      await sendAiMessage(sanitizedMessage);
     } else if (
       typeof selectedChat === "object" &&
       selectedChat.type === "room"
     ) {
       if (!activeRoomId) {
-        toast.error("Connecting to room... please try again in a moment");
+        notify.error("Connecting to room... please try again in a moment");
         return;
       }
-      // Handle community room message sending
+
       const payload = {
         roomId: activeRoomId,
         senderId: user.id,
         username: user.name,
-        text: message.trim(),
+        text: sanitizedMessage,
         messageType: "TEXT",
-        time: new Date().toLocaleTimeString([], {
-          hour: "2-digit",
-          minute: "2-digit",
-        }),
+        time: relativeTime(new Date()),
       };
+
       SendMessageToRoom(payload);
       setMessages((prev) => [...prev, { ...payload, type: "user" }]);
       setMessage("");
     }
-  };
-
+  } finally {
+    setIsSendingMessage(false);
+  }
+};
   // Listen for incoming messages
+  //Changed this for preventing duplicate listeners
   useEffect(() => {
     const handleIncomingMessage = (msg: FormattedMessage) => {
       if (msg.senderId === user?.id) return;
+
       if (
         typeof selectedChat === "object" &&
         selectedChat.type === "doctor" &&
@@ -672,7 +702,7 @@ export default function ChatPage() {
   }, [selectedChat, user]);
 
   return (
-    <div className="h-[calc(100%-1rem)] overflow-hidden flex flex-col mt-4">
+    <div className="h-[calc(100vh-5rem)] flex flex-col overflow-hidden">
       {/* Mobile Header */}
       <div className="lg:hidden p-4 border-b border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900">
         <div className="flex items-center justify-between">
@@ -704,9 +734,8 @@ export default function ChatPage() {
 
         {/* Chat Sidebar */}
         <div
-          className={`${
-            showSidebar ? "block" : "hidden"
-          } lg:block w-80 flex-shrink-0 lg:mr-6 lg:relative fixed lg:top-0 top-0 left-0 h-full z-50 lg:z-auto bg-white dark:bg-gray-900 lg:bg-transparent`}
+          className={`${showSidebar ? "block" : "hidden"
+            } lg:block w-72 xl:w-80 flex-shrink-0 lg:mr-6 lg:relative fixed top-0 left-0 h-full z-50 lg:z-auto bg-white dark:bg-gray-900 lg:bg-transparent transition-all duration-300`}
         >
           {/* Mobile close button */}
           <div className="lg:hidden flex justify-end p-4 border-b border-gray-200 dark:border-gray-700">
@@ -721,9 +750,8 @@ export default function ChatPage() {
 
           <Tabs defaultValue="ai" className="space-y-4 flex flex-col h-full">
             <TabsList
-              className={`grid w-full ${
-                user?.role === "DOCTOR" ? "grid-cols-4" : "grid-cols-3"
-              }`}
+              className={`grid w-full ${user?.role === "DOCTOR" ? "grid-cols-4" : "grid-cols-3"
+                }`}
             >
               <TabsTrigger value="ai" className="text-xs">
                 AI
@@ -752,11 +780,10 @@ export default function ChatPage() {
                 </CardHeader>
                 <CardContent className="flex-1 overflow-y-auto scrollbar-hide">
                   <div
-                    className={`p-3 rounded-lg cursor-pointer transition-colors ${
-                      selectedChat === "ai"
-                        ? "bg-purple-100 dark:bg-purple-900/30 border border-purple-200 dark:border-purple-700"
-                        : "hover:bg-gray-100 dark:hover:bg-gray-800"
-                    }`}
+                    className={`p-3 rounded-lg cursor-pointer transition-colors ${selectedChat === "ai"
+                      ? "bg-purple-100 dark:bg-purple-900/30 border border-purple-200 dark:border-purple-700"
+                      : "hover:bg-gray-100 dark:hover:bg-gray-800"
+                      }`}
                     onClick={() => {
                       setSelectedChat("ai");
                       setShowSidebar(false);
@@ -794,13 +821,12 @@ export default function ChatPage() {
                     doctors.map((chat) => (
                       <div
                         key={chat.id}
-                        className={`p-3 rounded-lg cursor-pointer transition-colors ${
-                          typeof selectedChat === "object" &&
+                        className={`p-3 rounded-lg cursor-pointer transition-colors ${typeof selectedChat === "object" &&
                           selectedChat.type === "doctor" &&
                           selectedChat.data.id === chat.id
-                            ? "bg-blue-100 dark:bg-blue-900/30 border border-blue-200 dark:border-blue-700"
-                            : "hover:bg-gray-100 dark:hover:bg-gray-800"
-                        }`}
+                          ? "bg-blue-100 dark:bg-blue-900/30 border border-blue-200 dark:border-blue-700"
+                          : "hover:bg-gray-100 dark:hover:bg-gray-800"
+                          }`}
                         onClick={() => {
                           setSelectedChat({ type: "doctor", data: chat });
                           setShowSidebar(false);
@@ -811,11 +837,11 @@ export default function ChatPage() {
                             <Avatar className="h-10 w-10">
                               <AvatarImage
                                 src={
-                                  chat.user.profilePicture || "/placeholder.svg"
+                                  chat.profilePicture || "/placeholder.svg"
                                 }
                               />
                               <AvatarFallback>
-                                {chat.user.name
+                                {chat.name
                                   .split(" ")
                                   .map((n) => n[0])
                                   .join("")}
@@ -824,7 +850,7 @@ export default function ChatPage() {
                           </div>
                           <div className="flex-1 min-w-0">
                             <h4 className="font-semibold text-gray-900 dark:text-white text-sm">
-                              {chat.user.name}
+                              {chat.name}
                             </h4>
                             <p className="text-xs text-gray-500 dark:text-gray-400">
                               {chat.specialty}
@@ -859,12 +885,11 @@ export default function ChatPage() {
                         dmConversations.map((conversation) => (
                           <div
                             key={conversation.otherUser.id}
-                            className={`p-4 border-b cursor-pointer hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors ${
-                              selectedConversation?.otherUser.id ===
+                            className={`p-4 border-b cursor-pointer hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors ${selectedConversation?.otherUser.id ===
                               conversation.otherUser.id
-                                ? "bg-green-50 dark:bg-green-900/20 border-l-4 border-l-green-500"
-                                : ""
-                            }`}
+                              ? "bg-green-50 dark:bg-green-900/20 border-l-4 border-l-green-500"
+                              : ""
+                              }`}
                             onClick={() => {
                               handleConversationSelect(conversation);
                               setShowSidebar(false);
@@ -890,15 +915,15 @@ export default function ChatPage() {
                                   {conversation.otherUser.name}
                                 </h4>
                                 <p className="text-xs text-gray-500 dark:text-gray-400 truncate">
-                                  {conversation.lastMessage.message}
+                                  {conversation.lastMessage?.message}
                                 </p>
                                 <p className="text-xs text-gray-400 dark:text-gray-500">
-                                  {new Date(
-                                    conversation.lastMessage.timestamp
-                                  ).toLocaleDateString()}
+                                  {conversation.lastMessage
+                                    ? relativeTime(conversation.lastMessage.timestamp)
+                                    : ""}
                                 </p>
                               </div>
-                              {conversation.unreadCount > 0 && (
+                              {conversation.unreadCount && conversation.unreadCount > 0 && (
                                 <Badge
                                   variant="destructive"
                                   className="text-xs"
@@ -944,13 +969,12 @@ export default function ChatPage() {
                     cityRoom.map((room) => (
                       <div
                         key={room.id}
-                        className={`p-3 rounded-lg cursor-pointer transition-colors ${
-                          typeof selectedChat === "object" &&
+                        className={`p-3 rounded-lg cursor-pointer transition-colors ${typeof selectedChat === "object" &&
                           selectedChat.type === "room" &&
                           selectedChat.name === room.name
-                            ? "bg-green-100 dark:bg-green-900/30 border border-green-200 dark:border-green-700"
-                            : "hover:bg-gray-100 dark:hover:bg-gray-800"
-                        }`}
+                          ? "bg-green-100 dark:bg-green-900/30 border border-green-200 dark:border-green-700"
+                          : "hover:bg-gray-100 dark:hover:bg-gray-800"
+                          }`}
                         onClick={() => {
                           setSelectedChat({ type: "room", ...room });
                           setShowSidebar(false);
@@ -982,7 +1006,7 @@ export default function ChatPage() {
         </div>
 
         {/* Chat Area */}
-        <div className="flex-1 flex flex-col min-w-0">
+        <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
           <Card className="h-full flex flex-col">
             {/* Chat Header */}
             <CardHeader className="border-b">
@@ -1006,9 +1030,10 @@ export default function ChatPage() {
                       variant="outline"
                       size="sm"
                       onClick={handleClearAiChat}
+                      disabled={isClearingAi}
                     >
                       <Trash2 className="h-4 w-4 mr-2" />
-                      Clear Chat
+                      {isClearingAi ? "Clearing..." : "Clear Chat"}
                     </Button>
                     <span className="text-sm text-gray-600 dark:text-gray-400">
                       Language:
@@ -1032,18 +1057,18 @@ export default function ChatPage() {
                   <div className="flex items-center gap-3">
                     <Avatar className="h-10 w-10">
                       <AvatarImage
-                        src={selectedChat.data.user.profilePicture}
+                        src={selectedChat.data.profilePicture}
                       />
                       <AvatarFallback>
-                        {selectedChat.data.user.name
+                        {selectedChat.data.name
                           .split(" ")
-                          .map((n) => n[0])
+                          .map((n: string) => n[0])
                           .join("")}
                       </AvatarFallback>
                     </Avatar>
                     <div>
                       <CardTitle className="text-lg">
-                        {selectedChat.data.user.name}
+                        {selectedChat.data.name}
                       </CardTitle>
                       <CardDescription>
                         {selectedChat.data.specialty} • Online
@@ -1082,23 +1107,21 @@ export default function ChatPage() {
             </CardHeader>
 
             {/* Messages Area */}
-            <CardContent className="flex-1 p-4 overflow-y-auto scrollbar-hide">
+            <CardContent className="flex-1 p-4 overflow-y-auto scrollbar-hide scroll-smooth">
               <div className="h-full">
                 {selectedChat === "ai" && (
                   <>
                     {aiMessages.map((msg) => (
                       <div
                         key={msg.id}
-                        className={`flex mb-4 ${
-                          msg.type === "user" ? "justify-end" : "justify-start"
-                        }`}
+                        className={`flex mb-4 ${msg.type === "user" ? "justify-end" : "justify-start"
+                          }`}
                       >
                         <div
-                          className={`max-w-[80%] p-3 rounded-lg ${
-                            msg.type === "user"
-                              ? "bg-blue-600 text-white"
-                              : "bg-gray-200 dark:bg-gray-700 text-gray-900 dark:text-white"
-                          }`}
+                          className={`max-w-[80%] p-3 rounded-lg ${msg.type === "user"
+                            ? "bg-blue-600 text-white"
+                            : "bg-gray-200 dark:bg-gray-700 text-gray-900 dark:text-white"
+                            }`}
                         >
                           {msg.type === "ai" ? (
                             <div className="text-sm">
@@ -1106,21 +1129,21 @@ export default function ChatPage() {
                                 <div className="mb-3">
                                   <Badge
                                     variant={
-                                      normalizeSeverity(msg.aiData.severity) ===
-                                      "severe"
+                                      normalizeSeverity(msg.aiData?.severity || "") ===
+                                        "severe"
                                         ? "destructive"
                                         : normalizeSeverity(
-                                            msg.aiData.severity
-                                          ) === "moderate"
-                                        ? "default"
-                                        : "secondary"
+                                          msg.aiData?.severity || ""
+                                        ) === "moderate"
+                                          ? "default"
+                                          : "secondary"
                                     }
                                     className="mb-2"
                                   >
-                                    {msg.aiData.severity
-                                      .charAt(0)
-                                      .toUpperCase() +
-                                      msg.aiData.severity.slice(1)}{" "}
+                                    {msg.aiData?.severity
+                                      ? msg.aiData.severity.charAt(0).toUpperCase() +
+                                        msg.aiData.severity.slice(1)
+                                      : "Unknown"}{" "}
                                     Severity
                                   </Badge>
                                 </div>
@@ -1159,28 +1182,32 @@ export default function ChatPage() {
                             </div>
                           ) : (
                             <p className="text-sm whitespace-pre-wrap">
-                              {msg.message}
+                              {sanitizeText(msg.message)}
                             </p>
                           )}
                           <p
-                            className={`text-xs mt-1 ${
-                              msg.type === "user"
-                                ? "text-blue-100"
-                                : "text-gray-500 dark:text-gray-400"
-                            }`}
+                            className={`text-xs mt-1 ${msg.type === "user"
+                              ? "text-blue-100"
+                              : "text-gray-500 dark:text-gray-400"
+                              }`}
                           >
                             {msg.time}
                           </p>
                         </div>
                       </div>
                     ))}
+                    {/*fix4*/}
                     {isAiLoading && (
                       <div className="flex justify-start mb-4">
                         <div className="bg-gray-200 dark:bg-gray-700 text-gray-900 dark:text-white p-3 rounded-lg max-w-[80%]">
                           <div className="flex items-center gap-2">
-                            <div className="animate-spin rounded-full h-4 w-4 border-b-2 border-purple-600"></div>
+                            <div className="flex space-x-1">
+                              <div className="w-2 h-2 bg-purple-600 rounded-full animate-bounce"></div>
+                              <div className="w-2 h-2 bg-purple-600 rounded-full animate-bounce delay-100"></div>
+                              <div className="w-2 h-2 bg-purple-600 rounded-full animate-bounce delay-200"></div>
+                            </div>
                             <span className="text-sm">
-                              AI is analyzing your symptoms...
+                              AI is analyzing...
                             </span>
                           </div>
                         </div>
@@ -1197,24 +1224,18 @@ export default function ChatPage() {
                       .filter((msg) =>
                         selectedChat.type === "room"
                           ? !msg.roomId ||
-                            msg.roomId === (activeRoomId || selectedChat.id)
+                          msg.roomId === (activeRoomId || selectedChat.id)
                           : true
                       )
                       .map((msg, index) => (
                         <div
                           key={index}
                           className={`flex mb-2 ${
-                            (msg as any).type === "user" ||
-                            msg.senderId === user?.id
-                              ? "justify-end"
-                              : "justify-start"
+                            msg.senderId === user?.id ? "justify-end" : "justify-start"
                           }`}
                         >
                           {selectedChat.type === "room" &&
-                            !(
-                              (msg as any).type === "user" ||
-                              msg.senderId === user?.id
-                            ) && (
+                            msg.senderId !== user?.id && (
                               <div className="mr-2 mt-[2px]">
                                 <Avatar className="h-6 w-6">
                                   <AvatarImage src={"/placeholder-user.jpg"} />
@@ -1225,8 +1246,11 @@ export default function ChatPage() {
                               </div>
                             )}
                           <div
+
+                            className={`max-w-[85%] sm:max-w-[75%] lg:max-w-[65%] py-2 px-[10px] rounded-lg ${(msg as any).type === "user" ||
+
                             className={`max-w-[80%] py-2 px-[10px] rounded-lg ${
-                              (msg as any).type === "user" ||
+
                               msg.senderId === user?.id
                                 ? "bg-blue-600 text-white"
                                 : "bg-gray-200 dark:bg-gray-700 text-gray-900 dark:text-white"
@@ -1234,13 +1258,13 @@ export default function ChatPage() {
                           >
                             {msg.messageType === "IMAGE" && msg.imageUrl ? (
                               <img
-                                src={msg.imageUrl}
+                                src={sanitizeImageUrl(msg.imageUrl)}
                                 alt="sent-img"
                                 className="rounded mb-1 max-w-full h-auto"
                               />
                             ) : (
                               <p className="text-sm whitespace-pre-wrap">
-                                {msg.text}
+                                {sanitizeText(msg.text)}
                               </p>
                             )}
                             <p className="text-xs mt-1 text-right text-gray-400">
@@ -1248,8 +1272,7 @@ export default function ChatPage() {
                             </p>
                           </div>
                           {selectedChat.type === "room" &&
-                            ((msg as any).type === "user" ||
-                              msg.senderId === user?.id) && (
+                            msg.senderId === user?.id && (
                               <div className="ml-2 mt-[2px]">
                                 <Avatar className="h-6 w-6">
                                   <AvatarImage src={user?.profilePicture} />
@@ -1338,22 +1361,50 @@ export default function ChatPage() {
               )}
 
             {/* Message Input */}
-            <div className="border-t p-4">
+            <div className="border-t p-4 bg-white dark:bg-gray-900 sticky bottom-0">
               <div className="flex gap-2">
+
+                {/* fix2 */}
                 <Input
                   placeholder="Type your message..."
                   value={message}
+                  disabled={selectedChat === "ai" && isAiLoading}
                   onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
                     setMessage(e.target.value)
                   }
-                  onKeyPress={(e: React.KeyboardEvent<HTMLInputElement>) =>
-                    e.key === "Enter" && handleSendMessage()
-                  }
-                  className="flex-1"
+                  onKeyDown={(e: React.KeyboardEvent<HTMLInputElement>) => {
+                    if (e.key === "Enter" && !isAiLoading) {
+                      e.preventDefault();
+                      handleSendMessage();
+                    }
+                  }}
+  
+                className="flex-1 rounded-xl"
                 />
-                <Button onClick={handleSendMessage} className="px-6">
+                {/* fix1 */}
+
+                <Button
+                  onClick={handleSendMessage}
+                  className="px-6 rounded-xl"
+                  disabled={!message.trim() || (selectedChat === "ai" && isAiLoading)}
+                >
                   <Send className="h-4 w-4" />
                 </Button>
+                <Button onClick={handleSendMessage}
+  className="px-6"
+  disabled={
+    !message.trim() ||
+    isSendingMessage ||
+    (selectedChat === "ai" && isAiLoading)
+  }
+>
+  {isSendingMessage ? (
+    <Loader2 className="h-4 w-4 animate-spin" />
+  ) : (
+    <Send className="h-4 w-4" />
+  )}
+</Button>
+
               </div>
             </div>
           </Card>

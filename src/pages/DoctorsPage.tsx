@@ -4,6 +4,9 @@ import { Input } from "../components/ui/input";
 import { Card, CardContent } from "../components/ui/card";
 import { Badge } from "../components/ui/badge";
 import { Avatar, AvatarFallback, AvatarImage } from "../components/ui/avatar";
+
+import { Skeleton } from "../components/ui/skeleton";
+
 import {
   Select,
   SelectContent,
@@ -20,34 +23,35 @@ import {
   DialogTitle,
   DialogFooter,
 } from "../components/ui/dialog";
-import { Search, MapPin, Clock, Filter, Heart, Video, User } from "lucide-react";
+import { Search, MapPin, Clock, Filter, Heart, Video, User, Loader2, Stethoscope } from "lucide-react";
 import { toast } from "sonner";
 import axios from "axios";
 import { useAuthStore } from "@/store/authstore";
+import EmptyState from "@/components/EmptyState";
 
 
 type FindDoctors = {
   id: string,
-  userId : string,
+  userId: string,
   specialty: string,
   clinicLocation: string,
   experience: string,
-  education : string,
-  bio : string,
-  languages : [string],
-  consultationFee : number,
-  user : {
+  education: string,
+  bio: string,
+  languages: string[];
+  consultationFee: number,
+  user: {
     name: string,
-    profilePicture : string
+    profilePicture: string
   },
-  nextAvailable : string
+  nextAvailable: string
 }
 
 type FindDoctorsApiResponse = {
-  statusCode : number,
-  message : string,
-  success : boolean,
-  data : FindDoctors[];
+  statusCode: number,
+  message: string,
+  success: boolean,
+  data: FindDoctors[];
 }
 
 type AppointmentBookingData = {
@@ -60,10 +64,12 @@ type AppointmentBookingData = {
 
 export default function DoctorsPage() {
   const [searchQuery, setSearchQuery] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
+  const [isSearching, setIsSearching] = useState(false);
   const [selectedSpecialty, setSelectedSpecialty] = useState("all");
   const [selectedLocation, setSelectedLocation] = useState("all");
-  const [doctors , setDoctors] = useState<FindDoctors[]>([]);
-  
+  const [doctors, setDoctors] = useState<FindDoctors[]>([]);
+
   // Booking dialog state
   const [isBookingDialogOpen, setIsBookingDialogOpen] = useState(false);
   const [selectedDoctor, setSelectedDoctor] = useState<FindDoctors | null>(null);
@@ -79,25 +85,42 @@ export default function DoctorsPage() {
   const user = useAuthStore((state) => state.user);
   const url = `${import.meta.env.VITE_BASE_URL}/api/patient`;
 
+  // Debounce search query
+  useEffect(() => {
+    setIsSearching(true);
+    const timer = setTimeout(() => {
+      setDebouncedSearch(searchQuery);
+      setIsSearching(false);
+    }, 400);
+
+    return () => clearTimeout(timer);
+  }, [searchQuery]);
+
   useEffect(() => {
     const fetchDoctors = async () => {
-      try{
-        const res = await axios.get<FindDoctorsApiResponse>(`${url}/fetchAllDoctors` , {withCredentials : true});
-        if(res.data.success){
-          setDoctors(res.data.data)
+      try {
+        const res = await axios.get<FindDoctorsApiResponse>(
+          `${url}/fetchAllDoctors`,
+          {
+            params: { search: debouncedSearch },
+            withCredentials: true,
+          }
+        );
+
+        if (res.data.success) {
+          setDoctors(res.data.data);
         }
-      }catch(err){
-        if(axios.isAxiosError(err) && err.response){
+      } catch (err) {
+        if (axios.isAxiosError(err) && err.response) {
           toast.error(err.response.data?.message || "Something went wrong");
-        }else{
+        } else {
           toast.error("An unexpected error occurred.");
         }
       }
     };
 
     fetchDoctors();
-  },[])
-
+  }, [debouncedSearch, url]);
 
   const specialties = [
     "Cardiology",
@@ -120,15 +143,12 @@ export default function DoctorsPage() {
   ];
 
   const filteredDoctors = doctors.filter((doctor) => {
-    const matchesSearch =
-      doctor.user.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      doctor.specialty.toLowerCase().includes(searchQuery.toLowerCase());
     const matchesSpecialty =
       selectedSpecialty === "all" || doctor.specialty === selectedSpecialty;
     const matchesLocation =
       selectedLocation === "all" || doctor.clinicLocation === selectedLocation;
 
-    return matchesSearch && matchesSpecialty && matchesLocation;
+    return matchesSpecialty && matchesLocation;
   });
 
   const openBookingDialog = (doctor: FindDoctors) => {
@@ -136,7 +156,7 @@ export default function DoctorsPage() {
       toast.error("Please login as a patient to book appointments");
       return;
     }
-    
+
     setSelectedDoctor(doctor);
     setBookingData({
       doctorId: doctor.id,
@@ -162,14 +182,14 @@ export default function DoctorsPage() {
 
   const handleBookingSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    
+
     if (!bookingData.date || !bookingData.time) {
       toast.error("Please select both date and time");
       return;
     }
 
     setIsBooking(true);
-    
+
     try {
       const res = await axios.post(
         `${url}/book-direct-appointment`,
@@ -183,7 +203,7 @@ export default function DoctorsPage() {
       }
     } catch (err) {
       if (axios.isAxiosError(err) && err.response) {
-        toast.error(err.response.data?.message || "Failed to ppiunppointment");
+        toast.error(err.response.data?.message || "Failed to book an appointment");
       } else {
         toast.error("An unexpected error occurred");
       }
@@ -229,8 +249,11 @@ export default function DoctorsPage() {
                   onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
                     setSearchQuery(e.target.value)
                   }
-                  className="pl-10"
+                  className="pl-10 pr-10"
                 />
+                {isSearching && (
+                  <Loader2 className="absolute right-3 top-1/2 transform -translate-y-1/2 h-4 w-4 text-gray-400 animate-spin" />
+                )}
               </div>
 
               <Select
@@ -276,16 +299,35 @@ export default function DoctorsPage() {
         </Card>
 
         {/* Results */}
-        <div className="mb-6">
+
+        <div className="mb-6 flex items-center justify-between">
           <p className="text-gray-600 dark:text-gray-300">
             Showing {filteredDoctors.length} doctors
           </p>
+          {isSearching && (
+            <span className="text-sm text-blue-600">
+              Searching...
+            </span>
+          )}
         </div>
 
         {/* Doctor Cards */}
-        <div className="grid gap-6">
-          {filteredDoctors.map((doctor) => (
-            <Card
+        {!isSearching && filteredDoctors.length === 0 ? (
+          <EmptyState
+            title="No Doctors Available Yet"
+            description="We couldn't find any doctors matching your search criteria. Try adjusting your filters or check back later as new doctors join our platform."
+            icon={<Stethoscope className="h-8 w-8" />}
+            ctaLabel="Clear Filters"
+            onCtaClick={() => {
+              setSearchQuery("");
+              setSelectedSpecialty("all");
+              setSelectedLocation("all");
+            }}
+          />
+        ) : (
+          <div className="grid gap-6">
+            {filteredDoctors.map((doctor) => (
+              <Card
               key={doctor.id}
               className="overflow-hidden hover:shadow-lg transition-shadow"
             >
@@ -311,11 +353,6 @@ export default function DoctorsPage() {
                           <h3 className="text-xl font-semibold text-gray-900 dark:text-white truncate">
                             {doctor.user.name}
                           </h3>
-                          {/* {doctor.verified && (
-                            <Badge className="bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-200 flex-shrink-0">
-                              Verified
-                            </Badge>
-                          )} */}
                         </div>
 
                         <p className="text-blue-600 dark:text-blue-400 font-medium mb-2">
@@ -327,7 +364,7 @@ export default function DoctorsPage() {
                             <MapPin className="h-4 w-4 flex-shrink-0" />
                             <span className="truncate">{doctor.clinicLocation}</span>
                           </div>
-                          
+
                           <span className="whitespace-nowrap">
                             {doctor.experience} experience
                           </span>
@@ -338,20 +375,20 @@ export default function DoctorsPage() {
                         </p>
 
                         <div className="flex flex-col gap-2">
-                        {doctor.education && (
+                          {doctor.education && (
+                            <div className="flex flex-wrap gap-2">
+                              <Badge variant="outline" className="text-xs">
+                                {doctor.education}
+                              </Badge>
+                            </div>
+                          )}
                           <div className="flex flex-wrap gap-2">
-                            <Badge variant="outline" className="text-xs">
-                              {doctor.education}
-                            </Badge>
+                            {doctor.languages.map((lang) => (
+                              <Badge key={lang} variant="outline" className="text-xs">
+                                {lang}
+                              </Badge>
+                            ))}
                           </div>
-                        )}
-                        <div className="flex flex-wrap gap-2">
-                          {doctor.languages.map((lang) => (
-                            <Badge key={lang} variant="outline" className="text-xs">
-                              {lang}
-                            </Badge>
-                          ))}
-                        </div>
                         </div>
                       </div>
                     </div>
@@ -382,7 +419,7 @@ export default function DoctorsPage() {
                         Book Appointment
                       </Button>
 
-                      
+
 
 
                     </div>
@@ -391,7 +428,9 @@ export default function DoctorsPage() {
               </CardContent>
             </Card>
           ))}
-        </div>
+          </div>
+        )}
+        
       </div>
 
       {/* Booking Dialog */}
@@ -400,7 +439,7 @@ export default function DoctorsPage() {
           <DialogHeader>
             <DialogTitle>Book Appointment</DialogTitle>
           </DialogHeader>
-          
+
           {selectedDoctor && (
             <>
               {/* Doctor Info */}
@@ -443,7 +482,7 @@ export default function DoctorsPage() {
                     <Label htmlFor="time">Time</Label>
                     <Select
                       value={bookingData.time}
-                      onValueChange={(value) => setBookingData(prev => ({ ...prev, time: value }))}
+                      onValueChange={(value: string) => setBookingData(prev => ({ ...prev, time: value }))}
                     >
                       <SelectTrigger>
                         <SelectValue placeholder="Select time" />
@@ -463,7 +502,7 @@ export default function DoctorsPage() {
                   <Label htmlFor="appointmentType">Appointment Type</Label>
                   <Select
                     value={bookingData.appointmentType}
-                    onValueChange={(value: "ONLINE" | "OFFLINE") => 
+                    onValueChange={(value: "ONLINE" | "OFFLINE") =>
                       setBookingData(prev => ({ ...prev, appointmentType: value }))
                     }
                   >

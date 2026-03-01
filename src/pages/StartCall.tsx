@@ -1,11 +1,8 @@
-import React, { useEffect, useState } from "react";
-import axios from "axios";
-import VideoCall from "../components/VideoCall";
+import React, { useEffect, useState, lazy, Suspense } from "react";
+import { logger } from "@/lib/logger";
+import { videoCallAPI } from "@/lib/services";
 
-interface MeetingResponse {
-  roomId: string;
-  token: string;
-}
+const VideoCall = lazy(() => import("../components/VideoCall"));
 
 const StartCall: React.FC = () => {
   const [meetingId, setMeetingId] = useState<string>("");
@@ -14,11 +11,11 @@ const StartCall: React.FC = () => {
   useEffect(() => {
     const getRoom = async () => {
       try {
-        const res = await axios.post<MeetingResponse>(`${import.meta.env.VITE_BASE_URL}/api/chat/get-token`);
+        const res = await videoCallAPI.getMeetingToken();
         setMeetingId(res.data.roomId);
         setToken(res.data.token);
       } catch (err) {
-        console.error("Error getting meeting token", err);
+        logger.error("Error getting meeting token", err as Error);
       }
     };
 
@@ -26,7 +23,9 @@ const StartCall: React.FC = () => {
   }, []);
 
   return meetingId && token ? (
-    <VideoCall meetingId={meetingId} token={token} name="Dr. Vasu" />
+    <Suspense fallback={<div className="text-center mt-10 text-xl">🔄 Loading Video Call...</div>}>
+      <VideoCall meetingId={meetingId} token={token} name="Dr. Vasu" />
+    </Suspense>
   ) : (
     <div className="text-center mt-10 text-xl">🔄 Starting Video Call...</div>
   );

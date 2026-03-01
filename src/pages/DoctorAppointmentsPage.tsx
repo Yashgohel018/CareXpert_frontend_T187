@@ -1,4 +1,5 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
+import { useNavigate } from "react-router-dom";
 import { Button } from "../components/ui/button";
 import {
   Card,
@@ -18,9 +19,13 @@ import {
   Mail,
 } from "lucide-react";
 import { useAuthStore } from "@/store/authstore";
+import { api } from "@/lib/api";
 import axios from "axios";
-import { toast } from "sonner";
 import { motion } from "framer-motion";
+import { notify } from "@/lib/toast";
+import { logger } from "@/lib/logger";
+import EmptyState from "@/components/EmptyState";
+import TemplateSelector from "@/components/TemplateSelector";
 import {
   Dialog,
   DialogContent,
@@ -66,6 +71,7 @@ type AppointmentApiResponse = {
 };
 
 export default function DoctorAppointmentsPage() {
+  const navigate = useNavigate();
   const [appointments, setAppointments] = useState<AppointmentRequest[]>([]);
   const [pendingRequests, setPendingRequests] = useState<AppointmentRequest[]>(
     []
@@ -83,10 +89,13 @@ export default function DoctorAppointmentsPage() {
     useState<string | null>(null);
   const [completeAfterPrescription, setCompleteAfterPrescription] =
     useState(false);
+  const [templateSelectorOpen, setTemplateSelectorOpen] = useState(false);
+
+  const apiBase = useMemo(() => {
+    return (api.defaults.baseURL || "/api").replace(/\/+$/, "");
+  }, []);
 
   const user = useAuthStore((state) => state.user);
-  const url = `${import.meta.env.VITE_BASE_URL}/api`;
-
   useEffect(() => {
     if (user?.role === "DOCTOR") {
       fetchAppointments();
@@ -98,14 +107,14 @@ export default function DoctorAppointmentsPage() {
       setLoading(true);
 
       // Fetch pending requests
-      const pendingResponse = await axios.get<AppointmentApiResponse>(
-        `${url}/doctor/pending-requests`,
+      const pendingResponse = await api.get<AppointmentApiResponse>(
+        `/doctor/pending-requests`,
         { withCredentials: true }
       );
 
       // Fetch all appointments
-      const allResponse = await axios.get<AppointmentApiResponse>(
-        `${url}/doctor/all-appointments`,
+      const allResponse = await api.get<AppointmentApiResponse>(
+        `/doctor/all-appointments`,
         { withCredentials: true }
       );
 
@@ -117,13 +126,13 @@ export default function DoctorAppointmentsPage() {
         setAppointments(allResponse.data.data);
       }
     } catch (error) {
-      console.error("Error fetching appointments:", error);
+      logger.error("Error fetching appointments:", error as Error);
       if (axios.isAxiosError(error) && error.response) {
-        toast.error(
+        notify.error(
           error.response.data?.message || "Failed to fetch appointments"
         );
       } else {
-        toast.error("Failed to fetch appointments");
+        notify.error("Failed to fetch appointments");
       }
     } finally {
       setLoading(false);
@@ -133,24 +142,24 @@ export default function DoctorAppointmentsPage() {
   const handleAcceptAppointment = async (appointmentId: string) => {
     try {
       setProcessing(true);
-      const response = await axios.patch(
-        `${url}/doctor/appointment-requests/${appointmentId}/respond`,
+      const response = await api.patch(
+        `/doctor/appointment-requests/${appointmentId}/respond`,
         { action: "accept" },
         { withCredentials: true }
       );
 
       if (response.data.success) {
-        toast.success("Appointment accepted successfully!");
+        notify.success("Appointment accepted successfully!");
         fetchAppointments();
       }
     } catch (error) {
-      console.error("Error accepting appointment:", error);
+      logger.error("Error accepting appointment:", error as Error);
       if (axios.isAxiosError(error) && error.response) {
-        toast.error(
+        notify.error(
           error.response.data?.message || "Failed to accept appointment"
         );
       } else {
-        toast.error("Failed to accept appointment");
+        notify.error("Failed to accept appointment");
       }
     } finally {
       setProcessing(false);
@@ -159,36 +168,36 @@ export default function DoctorAppointmentsPage() {
 
   const handleSubmitPrescription = async () => {
     if (!prescriptionForAppointmentId || !prescriptionText.trim()) {
-      toast.error("Please enter prescription");
+      notify.error("Please enter prescription");
       return;
     }
     try {
       setProcessing(true);
-      const res = await axios.post(
-        `${url}/doctor/appointments/${prescriptionForAppointmentId}/prescription`,
+      const res = await api.post(
+        `/doctor/appointments/${prescriptionForAppointmentId}/prescription`,
         { prescriptionText: prescriptionText.trim() },
         { withCredentials: true }
       );
       if (res.data.success) {
-        toast.success("Prescription saved");
+        notify.success("Prescription saved");
         // If we initiated from "Mark Completed", mark the appointment as completed now
         if (completeAfterPrescription && prescriptionForAppointmentId) {
           try {
-            const completeRes = await axios.patch(
-              `${url}/doctor/appointments/${prescriptionForAppointmentId}/complete`,
+            const completeRes = await api.patch(
+              `/doctor/appointments/${prescriptionForAppointmentId}/complete`,
               {},
               { withCredentials: true }
             );
             if (completeRes.data.success) {
-              toast.success("Appointment marked as completed");
+              notify.success("Appointment marked as completed");
             }
           } catch (error) {
             if (axios.isAxiosError(error) && error.response) {
-              toast.error(
+              notify.error(
                 error.response.data?.message || "Failed to mark as completed"
               );
             } else {
-              toast.error("Failed to mark as completed");
+              notify.error("Failed to mark as completed");
             }
           }
         }
@@ -201,11 +210,11 @@ export default function DoctorAppointmentsPage() {
       }
     } catch (error) {
       if (axios.isAxiosError(error) && error.response) {
-        toast.error(
+        notify.error(
           error.response.data?.message || "Failed to save prescription"
         );
       } else {
-        toast.error("Failed to save prescription");
+        notify.error("Failed to save prescription");
       }
     } finally {
       setProcessing(false);
@@ -237,14 +246,14 @@ export default function DoctorAppointmentsPage() {
 
   const handleRejectAppointment = async () => {
     if (!selectedAppointment || !rejectionReason.trim()) {
-      toast.error("Please provide a reason for rejection");
+      notify.error("Please provide a reason for rejection");
       return;
     }
 
     try {
       setProcessing(true);
-      const response = await axios.patch(
-        `${url}/doctor/appointment-requests/${selectedAppointment.id}/respond`,
+      const response = await api.patch(
+        `/doctor/appointment-requests/${selectedAppointment.id}/respond`,
         {
           action: "reject",
           rejectionReason: rejectionReason.trim(),
@@ -253,20 +262,20 @@ export default function DoctorAppointmentsPage() {
       );
 
       if (response.data.success) {
-        toast.success("Appointment request rejected");
+        notify.success("Appointment request rejected");
         setRejectDialogOpen(false);
         setRejectionReason("");
         setSelectedAppointment(null);
         fetchAppointments(); // Refresh the list
       }
     } catch (error) {
-      console.error("Error rejecting appointment:", error);
+      logger.error("Error rejecting appointment:", error as Error);
       if (axios.isAxiosError(error) && error.response) {
-        toast.error(
+        notify.error(
           error.response.data?.message || "Failed to reject appointment"
         );
       } else {
-        toast.error("Failed to reject appointment");
+        notify.error("Failed to reject appointment");
       }
     } finally {
       setProcessing(false);
@@ -350,21 +359,19 @@ export default function DoctorAppointmentsPage() {
         <div className="flex space-x-1 bg-gray-100 dark:bg-gray-800 p-1 rounded-lg w-fit">
           <button
             onClick={() => setActiveTab("requests")}
-            className={`px-4 py-2 rounded-md text-sm font-medium transition-colors ${
-              activeTab === "requests"
+            className={`px-4 py-2 rounded-md text-sm font-medium transition-colors ${activeTab === "requests"
                 ? "bg-white dark:bg-gray-700 text-gray-900 dark:text-white shadow-sm"
                 : "text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white"
-            }`}
+              }`}
           >
             Pending Requests ({pendingRequests.length})
           </button>
           <button
             onClick={() => setActiveTab("all")}
-            className={`px-4 py-2 rounded-md text-sm font-medium transition-colors ${
-              activeTab === "all"
+            className={`px-4 py-2 rounded-md text-sm font-medium transition-colors ${activeTab === "all"
                 ? "bg-white dark:bg-gray-700 text-gray-900 dark:text-white shadow-sm"
                 : "text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white"
-            }`}
+              }`}
           >
             All Appointments ({appointments.length})
           </button>
@@ -387,17 +394,13 @@ export default function DoctorAppointmentsPage() {
           </div>
 
           {pendingRequests.length === 0 ? (
-            <Card>
-              <CardContent className="flex flex-col items-center justify-center py-12">
-                <Calendar className="h-12 w-12 text-gray-400 mb-4" />
-                <h3 className="text-lg font-medium text-gray-900 dark:text-white mb-2">
-                  No pending requests
-                </h3>
-                <p className="text-gray-500 dark:text-gray-400 text-center">
-                  You don't have any pending appointment requests at the moment.
-                </p>
-              </CardContent>
-            </Card>
+            <EmptyState
+              title="No Pending Requests"
+              description="You don't have any pending appointment requests at the moment. New requests from patients will appear here."
+              icon={<Calendar className="h-8 w-8" />}
+              ctaLabel="Refresh"
+              onCtaClick={fetchAppointments}
+            />
           ) : (
             <div className="grid gap-6">
               {pendingRequests.map((appointment) => (
@@ -579,19 +582,15 @@ export default function DoctorAppointmentsPage() {
           </div>
 
           {appointments.length === 0 ? (
-            <Card>
-              <CardContent className="flex flex-col items-center justify-center py-12">
-                <Calendar className="h-12 w-12 text-gray-400 mb-4" />
-                <h3 className="text-lg font-medium text-gray-900 dark:text-white mb-2">
-                  No appointments found
-                </h3>
-                <p className="text-gray-500 dark:text-gray-400 text-center">
-                  You don't have any appointments scheduled yet.
-                </p>
-              </CardContent>
-            </Card>
+            <EmptyState
+              title="No Appointments Scheduled"
+              description="You don't have any appointments yet. Once patients book appointments with you, they will appear here."
+              icon={<Calendar className="h-8 w-8" />}
+              ctaLabel="View Pending Requests"
+              onCtaClick={() => setActiveTab("requests")}
+            />
           ) : (
-            <div className="grid gap-4">
+            <div className="space-y-6">
               {appointments.map((appointment) => (
                 <motion.div
                   key={appointment.id}
@@ -677,7 +676,7 @@ export default function DoctorAppointmentsPage() {
                             variant="secondary"
                             onClick={() =>
                               window.open(
-                                `${url}/patient/prescription-pdf/${appointment.prescriptionId}`,
+                                `${apiBase}/doctor/prescription-pdf/${appointment.prescriptionId}`,
                                 "_blank"
                               )
                             }
@@ -685,6 +684,14 @@ export default function DoctorAppointmentsPage() {
                             View Prescription
                           </Button>
                         )}
+                        <Button
+                          variant="outline"
+                          onClick={() =>
+                            navigate(`/doctor/reports?patientId=${appointment.patient.id}`)
+                          }
+                        >
+                          View Reports
+                        </Button>
                         {canMarkCompleted(appointment) && (
                           <Button
                             className="bg-blue-600 hover:bg-blue-700 text-white"
@@ -718,17 +725,27 @@ export default function DoctorAppointmentsPage() {
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-4">
-            <div>
+            <div className="flex items-center justify-between">
               <Label htmlFor="prescription-text">Prescription</Label>
-              <Textarea
-                id="prescription-text"
-                placeholder="Medication, dosage, instructions..."
-                value={prescriptionText}
-                onChange={(e) => setPrescriptionText(e.target.value)}
-                className="mt-1"
-                rows={8}
-              />
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setTemplateSelectorOpen(true)}
+                className="gap-2"
+              >
+                <FileText className="h-4 w-4" />
+                Use Template
+              </Button>
             </div>
+            <Textarea
+              id="prescription-text"
+              placeholder="Medication, dosage, instructions..."
+              value={prescriptionText}
+              onChange={(e) => setPrescriptionText(e.target.value)}
+              className="mt-1"
+              rows={8}
+            />
           </div>
           <DialogFooter>
             <Button
@@ -750,6 +767,13 @@ export default function DoctorAppointmentsPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* Template Selector Dialog */}
+      <TemplateSelector
+        isOpen={templateSelectorOpen}
+        onClose={() => setTemplateSelectorOpen(false)}
+        onSelectTemplate={(text) => setPrescriptionText(text)}
+      />
     </div>
   );
 }

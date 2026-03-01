@@ -1,54 +1,63 @@
 import { NavLink } from "react-router-dom";
 import { Button } from "./ui/button";
 import { Badge } from "./ui/badge";
-import { 
-  Home, 
-  Calendar, 
-  Search, 
-  FileText, 
-  Pill, 
-  MapPin, 
-  Clock, 
-  User, 
+import {
+  Home,
+  Calendar,
+  Search,
+  FileText,
+  Pill,
+  MapPin,
+  Clock,
+  User,
   X,
   Bell,
-  MessageCircle
+  MessageCircle,
+  Star,
+  BookTemplate
 } from "lucide-react";
 import { useAuthStore } from "@/store/authstore";
 import { motion, AnimatePresence } from "framer-motion";
-import { useEffect, useState } from "react";
-import axios from "axios";
+import { logger } from "@/lib/logger";
+import { useEffect, useState, useRef, memo } from "react";
+import { api } from "@/lib/api";
 
 interface SidebarProps {
   isOpen: boolean;
   onToggle: () => void;
 }
 
-export function Sidebar({ isOpen, onToggle }: SidebarProps) {
+export const Sidebar = memo(function Sidebar({ isOpen, onToggle }: SidebarProps) {
   const user = useAuthStore((state) => state.user);
   const [unreadCount, setUnreadCount] = useState(0);
+  const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  // Fetch unread notification count
+  // Fetch unread notification count with optimized polling
   useEffect(() => {
     if (user) {
       const fetchUnreadCount = async () => {
         try {
-          const response = await axios.get(
-            `${import.meta.env.VITE_BASE_URL}/api/user/notifications/unread-count`,
-            { withCredentials: true }
-          );
+          const response = await api.get('/user/notifications/unread-count');
           if (response.data.success) {
             setUnreadCount(response.data.data.unreadCount);
           }
         } catch (error) {
-          console.error("Error fetching unread count:", error);
+          logger.error("Error fetching unread count:", error as Error);
         }
       };
 
+      // Initial fetch
       fetchUnreadCount();
-      // Poll for updates every 30 seconds
-      const interval = setInterval(fetchUnreadCount, 30000);
-      return () => clearInterval(interval);
+
+      // Poll every 10 seconds for real-time updates
+      intervalRef.current = setInterval(fetchUnreadCount, 10000);
+
+      return () => {
+        if (intervalRef.current) {
+          clearInterval(intervalRef.current);
+          intervalRef.current = null;
+        }
+      };
     }
   }, [user]);
 
@@ -63,6 +72,10 @@ export function Sidebar({ isOpen, onToggle }: SidebarProps) {
         { href: "/dashboard/doctor", label: "Home", icon: Home },
         { href: "/doctor/appointments", label: "Appointment Requests", icon: Calendar },
         { href: "/doctor/appointment-history", label: "Appointment History", icon: Clock },
+        { href: "/doctor/prescriptions", label: "Prescriptions", icon: Pill },
+        { href: "/doctor/prescription-templates", label: "Prescription Templates", icon: BookTemplate },
+        { href: "/doctor/reports", label: "Patient Reports", icon: FileText },
+        { href: "/doctor/reviews", label: "My Reviews", icon: Star },
         { href: "/chat", label: "Chat", icon: MessageCircle },
         { href: "/notifications", label: "Notifications", icon: Bell, badge: unreadCount },
         { href: "/profile", label: "Profile", icon: User },
@@ -79,6 +92,7 @@ export function Sidebar({ isOpen, onToggle }: SidebarProps) {
         { href: "/notifications", label: "Notifications", icon: Bell, badge: unreadCount },
         { href: "/pharmacy", label: "Pharmacy Near Me", icon: MapPin },
         { href: "/appointment-history", label: "Appointment History", icon: Clock },
+        { href: "/my-reviews", label: "My Reviews", icon: Star },
         { href: "/profile", label: "Profile", icon: User },
       ];
     }
@@ -112,7 +126,7 @@ export function Sidebar({ isOpen, onToggle }: SidebarProps) {
         <nav className="flex-1 px-4 py-6 space-y-2">
           {navItems.map((item) => {
             const Icon = item.icon;
-            
+
             return (
               <motion.div
                 key={item.href}
@@ -122,10 +136,9 @@ export function Sidebar({ isOpen, onToggle }: SidebarProps) {
                 <NavLink
                   to={item.href}
                   className={({ isActive }) =>
-                    `flex items-center justify-between px-4 py-3 rounded-xl transition-colors ${
-                      isActive 
-                        ? 'bg-blue-100/70 dark:bg-blue-400/10 text-blue-700 dark:text-blue-300' 
-                        : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100/80 dark:hover:bg-zinc-800/70'
+                    `flex items-center justify-between px-4 py-3 rounded-xl transition-colors ${isActive
+                      ? 'bg-blue-100/70 dark:bg-blue-400/10 text-blue-700 dark:text-blue-300'
+                      : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100/80 dark:hover:bg-zinc-800/70'
                     }`
                   }
                 >
@@ -148,7 +161,7 @@ export function Sidebar({ isOpen, onToggle }: SidebarProps) {
       {/* Mobile Sidebar */}
       <motion.aside
         initial={false}
-        animate={{ 
+        animate={{
           x: isOpen ? 0 : "-100%",
           transition: { type: "spring", damping: 25, stiffness: 200 }
         }}
@@ -169,7 +182,7 @@ export function Sidebar({ isOpen, onToggle }: SidebarProps) {
         <nav className="flex-1 px-4 py-6 space-y-2">
           {navItems.map((item) => {
             const Icon = item.icon;
-            
+
             return (
               <motion.div
                 key={item.href}
@@ -179,10 +192,9 @@ export function Sidebar({ isOpen, onToggle }: SidebarProps) {
                 <NavLink
                   to={item.href}
                   className={({ isActive }) =>
-                    `flex items-center justify-between px-4 py-3 rounded-xl transition-colors ${
-                      isActive 
-                        ? 'bg-blue-100/70 dark:bg-blue-400/10 text-blue-700 dark:text-blue-300' 
-                        : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100/80 dark:hover:bg-zinc-800/70'
+                    `flex items-center justify-between px-4 py-3 rounded-xl transition-colors ${isActive
+                      ? 'bg-blue-100/70 dark:bg-blue-400/10 text-blue-700 dark:text-blue-300'
+                      : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100/80 dark:hover:bg-zinc-800/70'
                     }`
                   }
                   onClick={() => {
@@ -209,4 +221,4 @@ export function Sidebar({ isOpen, onToggle }: SidebarProps) {
       </motion.aside>
     </>
   );
-}
+});

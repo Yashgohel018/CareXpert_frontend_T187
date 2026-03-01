@@ -22,18 +22,18 @@ import { Textarea } from "../components/ui/textarea";
 import { Label } from "../components/ui/label";
 import {
   Clock,
-  User,
   Calendar,
-  MapPin,
   CheckCircle,
   XCircle,
   MessageSquare,
   AlertCircle,
 } from "lucide-react";
 import { useAuthStore } from "@/store/authstore";
+import { relativeTime } from "@/lib/utils";
+import { api } from "@/lib/api";
 import axios from "axios";
-import { toast } from "sonner";
 import { motion } from "framer-motion";
+import { notify } from "@/lib/toast";
 
 type PendingRequest = {
   id: string;
@@ -70,8 +70,6 @@ export default function DoctorPendingRequestsPage() {
   const [rejectionReason, setRejectionReason] = useState("");
   const [alternativeSlots, setAlternativeSlots] = useState("");
   const [isProcessing, setIsProcessing] = useState(false);
-  const url = `${import.meta.env.VITE_BASE_URL}/api/doctor`;
-
   useEffect(() => {
     if (!user || user.role !== "DOCTOR") {
       navigate("/auth/login");
@@ -85,15 +83,15 @@ export default function DoctorPendingRequestsPage() {
   const fetchPendingRequests = async () => {
     try {
       setIsLoading(true);
-      const res = await axios.get(`${url}/pending-requests`, { withCredentials: true });
+      const res = await api.get(`/doctor/pending-requests`, { withCredentials: true });
       if (res.data.success) {
         setPendingRequests(res.data.data);
       }
     } catch (err) {
       if (axios.isAxiosError(err) && err.response) {
-        toast.error(err.response.data?.message || "Failed to fetch pending requests");
+        notify.error(err.response.data?.message || "Failed to fetch pending requests");
       } else {
-        toast.error("Unknown error occurred");
+        notify.error("Unknown error occurred");
       }
     } finally {
       setIsLoading(false);
@@ -111,8 +109,8 @@ export default function DoctorPendingRequestsPage() {
 
     try {
       setIsProcessing(true);
-      const payload: any = { action };
-      
+      const payload: { action: string; rejectionReason?: string; alternativeSlots?: string[] } = { action };
+
       if (action === "reject") {
         payload.rejectionReason = rejectionReason;
         if (alternativeSlots.trim()) {
@@ -120,14 +118,14 @@ export default function DoctorPendingRequestsPage() {
         }
       }
 
-      const res = await axios.patch(
-        `${url}/appointment-requests/${selectedRequest.id}/respond`,
+      const res = await api.patch(
+        `/doctor/appointment-requests/${selectedRequest.id}/respond`,
         payload,
         { withCredentials: true }
       );
 
       if (res.data.success) {
-        toast.success(`Appointment request ${action}ed successfully`);
+        notify.success(`Appointment request ${action}ed successfully`);
         await fetchPendingRequests(); // Refresh the list
         setIsDialogOpen(false);
         setSelectedRequest(null);
@@ -137,9 +135,9 @@ export default function DoctorPendingRequestsPage() {
       }
     } catch (err) {
       if (axios.isAxiosError(err) && err.response) {
-        toast.error(err.response.data?.message || "Failed to process request");
+        notify.error(err.response.data?.message || "Failed to process request");
       } else {
-        toast.error("Unknown error occurred");
+        notify.error("Unknown error occurred");
       }
     } finally {
       setIsProcessing(false);
@@ -222,7 +220,7 @@ export default function DoctorPendingRequestsPage() {
                           {request.appointmentType}
                         </Badge>
                         <Badge variant="secondary" className="text-xs">
-                          {new Date(request.createdAt).toLocaleDateString()}
+                          {relativeTime(request.createdAt)}
                         </Badge>
                       </div>
                     </div>
@@ -315,7 +313,7 @@ export default function DoctorPendingRequestsPage() {
               No Pending Requests
             </h3>
             <p className="text-gray-600 dark:text-gray-300 max-w-md mx-auto">
-              You don't have any pending appointment requests at the moment. 
+              You don't have any pending appointment requests at the moment.
               New requests will appear here when patients book appointments.
             </p>
           </motion.div>
@@ -330,13 +328,13 @@ export default function DoctorPendingRequestsPage() {
               {action === "accept" ? "Accept Appointment Request" : "Reject Appointment Request"}
             </DialogTitle>
             <DialogDescription>
-              {action === "accept" 
+              {action === "accept"
                 ? "Are you sure you want to accept this appointment request? The patient will be notified."
                 : "Please provide a reason for rejecting this appointment request. You can also suggest alternative time slots."
               }
             </DialogDescription>
           </DialogHeader>
-          
+
           {selectedRequest && (
             <div className="space-y-4">
               <div className="p-3 bg-gray-50 dark:bg-gray-800 rounded-lg">

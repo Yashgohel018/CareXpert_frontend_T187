@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useCallback } from "react";
 import { Button } from "../components/ui/button";
 import {
   Card,
@@ -9,22 +9,43 @@ import {
 } from "../components/ui/card";
 import { Upload, FileText, AlertCircle } from "lucide-react";
 import { Alert, AlertDescription } from "../components/ui/alert";
+import { api } from "@/lib/api";
 import axios from "axios";
-import { toast } from "sonner";
 import { Badge } from "../components/ui/badge";
+import { notify } from "@/lib/toast";
+import { logger } from "@/lib/logger";
+
+interface AbnormalValue {
+  name: string;
+  value: string | number;
+  unit: string;
+  normal: string;
+  issue: string;
+}
+
+interface ReportAnalysisResult {
+  id?: string;
+  filename?: string;
+  status?: "IDLE" | "PROCESSING" | "COMPLETED" | "FAILED";
+  summary?: string;
+  abnormalValues?: AbnormalValue[];
+  possibleConditions?: (string | { condition: string })[];
+  recommendation?: string;
+  disclaimer?: string;
+  error?: string;
+}
 
 export default function UploadReportPage() {
   const [file, setFile] = useState<File | null>(null);
   const [isUploading, setIsUploading] = useState(false);
-  const [reportId, setReportId] = useState<string | null>(null);
+  const [, setReportId] = useState<string | null>(null);
   const [status, setStatus] = useState<
     "IDLE" | "PROCESSING" | "COMPLETED" | "FAILED"
   >("IDLE");
-  const [result, setResult] = useState<any | null>(null);
+  const [result, setResult] = useState<ReportAnalysisResult | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const pollRef = useRef<number | null>(null);
-  const apiBase = `${import.meta.env.VITE_BASE_URL}/api`;
   const LS_REPORT_STATE_KEY = "report-analyzer-state";
   const LS_LAST_RESULT_KEY = "report-analyzer-last";
 
@@ -41,6 +62,55 @@ export default function UploadReportPage() {
       pollRef.current = null;
     }
   };
+
+  const startPolling = useCallback((id: string) => {
+    stopPolling();
+
+    let errorCount = 0;
+    const maxErrors = 3;
+
+    pollRef.current = window.setInterval(async () => {
+      try {
+        const res = await api.get(`/report/${id}`, {
+          withCredentials: true,
+        });
+
+        // Reset error count on success
+        errorCount = 0;
+
+        if (res.data?.success) {
+          const r = res.data.data;
+          if (r.status === "COMPLETED") {
+            setStatus("COMPLETED");
+            setResult(r);
+            stopPolling(); // ✅ Stop on success
+            setIsUploading(false);
+            notify.success("Report analyzed successfully");
+          } else if (r.status === "FAILED") {
+            setStatus("FAILED");
+            setErrorMessage(r.error || "Analysis failed");
+            stopPolling(); // ✅ Stop on failure
+            setIsUploading(false);
+            notify.error(r.error || "Report analysis failed");
+          } else {
+            setStatus("PROCESSING");
+          }
+        }
+      } catch (err) {
+        errorCount++;
+        logger.error("Polling error:", err);
+
+        // ✅ Stop after multiple errors
+        if (errorCount >= maxErrors) {
+          stopPolling();
+          setStatus("FAILED");
+          setErrorMessage("Connection error - please try again");
+          setIsUploading(false); // ensure UI unlocks if polling finally dies
+          notify.error("Failed to check report status");
+        }
+      }
+    }, 2000);
+  }, []);
 
   useEffect(() => {
     try {
@@ -65,41 +135,17 @@ export default function UploadReportPage() {
           setStatus(parsedLast.status || "COMPLETED");
         }
       }
-    } catch {}
+    } catch { /* ignore */ }
 
     return () => stopPolling();
-  }, []);
+  }, [startPolling]);
 
-  const startPolling = (id: string) => {
-    stopPolling();
-    pollRef.current = window.setInterval(async () => {
-      try {
-        const res = await axios.get(`${apiBase}/report/${id}`, {
-          withCredentials: true,
-        });
-        if (res.data?.success) {
-          const r = res.data.data;
-          if (r.status === "COMPLETED") {
-            setStatus("COMPLETED");
-            setResult(r);
-            stopPolling();
-            setIsUploading(false);
-            toast.success("Report analyzed successfully");
-          } else if (r.status === "FAILED") {
-            setStatus("FAILED");
-            setErrorMessage(r.error || "Analysis failed");
-            stopPolling();
-            setIsUploading(false);
-            toast.error(r.error || "Report analysis failed");
-          } else {
-            setStatus("PROCESSING");
-          }
-        }
-      } catch (err) {
-        // keep polling briefly; show toast once
-      }
-    }, 2000);
-  };
+  // ✅ Also cleanup when file changes
+  useEffect(() => {
+    if (file) {
+      stopPolling(); // Stop any existing polling when new file selected
+    }
+  }, [file]);
 
   const handleSubmit = async () => {
     if (!file) return;
@@ -112,28 +158,27 @@ export default function UploadReportPage() {
       const form = new FormData();
       form.append("report", file);
 
-      const res = await axios.post(`${apiBase}/report`, form, {
+      const res = await api.post(`/report`, form, {
         withCredentials: true,
         headers: { "Content-Type": "multipart/form-data" },
       });
 
       if (res.data?.success && res.data?.data?.reportId) {
         const id = res.data.data.reportId as string;
-        setReportId(id);
         startPolling(id);
-        toast.message("Report uploaded", {
-          description: "Analyzing in background...",
-        });
+        notify.info("Report uploaded. Analyzing in background...");
       } else {
         throw new Error(res.data?.message || "Upload failed");
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       setIsUploading(false);
       setStatus("FAILED");
       const msg =
-        err?.response?.data?.message || err?.message || "Upload failed";
+        axios.isAxiosError(err)
+          ? err.response?.data?.message || err.message
+          : err instanceof Error ? err.message : "Upload failed";
       setErrorMessage(msg);
-      toast.error(msg);
+      notify.error(msg);
     }
   };
 
@@ -281,27 +326,34 @@ export default function UploadReportPage() {
                       <div className="font-semibold mb-2">Abnormal Values</div>
                       <div className="space-y-3">
                         {result.abnormalValues
-                          .map((raw: any, i: number) => {
+                          .map((raw: unknown, i: number) => {
+                            const obj = raw as Record<string, unknown>;
                             const name =
-                              raw.test_name ||
-                              raw.testName ||
-                              raw.parameter ||
+                              (obj.test_name as string) ||
+                              (obj.testName as string) ||
+                              (obj.parameter as string) ||
                               `Result ${i + 1}`;
                             const value =
-                              raw.value ??
-                              raw.measured_value ??
-                              raw.measuredValue;
-                            const unit = raw.unit || raw.units || "";
+                              (obj.value as string | number) ??
+                              (obj.measured_value as string | number) ??
+                              (obj.measuredValue as string | number);
+                            const unit =
+                              (obj.unit as string) ||
+                              (obj.units as string) ||
+                              "";
                             const normal =
-                              raw.normal_range ||
-                              raw.normalRange ||
-                              raw.reference ||
+                              (obj.normal_range as string) ||
+                              (obj.normalRange as string) ||
+                              (obj.reference as string) ||
                               "";
                             const issue =
-                              raw.issue || raw.reason || raw.flag || "";
+                              (obj.issue as string) ||
+                              (obj.reason as string) ||
+                              (obj.flag as string) ||
+                              "";
                             return { name, value, unit, normal, issue };
                           })
-                          .map((v: any, idx: number) => (
+                          .map((v, idx: number) => (
                             <div
                               key={`${v.name}-${idx}`}
                               className="rounded-lg border border-red-500/20 bg-red-500/5 p-4"
@@ -346,11 +398,11 @@ export default function UploadReportPage() {
                       </div>
                       <ul className="list-disc pl-6 space-y-1">
                         {result.possibleConditions.map(
-                          (c: any, idx: number) => (
+                          (c: string | { condition: string }, idx: number) => (
                             <li key={idx}>
                               {typeof c === "string"
                                 ? c
-                                : c?.condition || JSON.stringify(c)}
+                                : c.condition}
                             </li>
                           )
                         )}
